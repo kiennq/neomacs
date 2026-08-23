@@ -28,6 +28,7 @@ use neovm_value::value::Value;
 use reap::ChildStatusChange;
 use std::cell::RefCell;
 use std::net::TcpListener;
+use std::path::Path;
 use std::rc::Rc;
 #[cfg(windows)]
 use std::sync::mpsc;
@@ -2738,6 +2739,46 @@ fn stderr_pipe_wait_notifies_a_pending_owner_stop_first() {
     );
 }
 
+#[test]
+fn deferred_terminal_status_without_child_is_published_in_service_pass() {
+    crate::test_utils::init_test_tracing();
+    let mut eval = crate::test_utils::new_context();
+    let id = eval.processes_mut().create_process_with_kind(
+        "deferred-terminal".into(),
+        Value::NIL,
+        String::new(),
+        vec![],
+        ProcessKindWithoutDevice::Pipe,
+        ProcessCodingSystems::gnu_make_process_initial(),
+    );
+    let (reader, _writer) = os_pipe::pipe().expect("deferred terminal pipe");
+    {
+        let process = eval.processes_mut().get_mut(id).expect("deferred process");
+        process
+            .live_io_mut()
+            .set_child_stdout(Some(ChildOutputReader::Shared(reader)));
+        process.status = process_status_run_value();
+        process.pending_status = process_status_exit_value(0);
+        process.status_notify_pending = true;
+    }
+
+    let request = ProcessOutputServiceRequest::target_only(id);
+    eval.poll_process_output_for_service_request(&request)
+        .expect("deferred status service pass");
+
+    assert!(
+        eval.processes().get(id).is_none(),
+        "terminal deferred notification must retire the process"
+    );
+    let process = eval
+        .processes()
+        .get_any(id)
+        .expect("retired process keeps its Lisp-visible state");
+    assert_eq!(process.status, process_status_exit_value(0));
+    assert_eq!(process.pending_status, Value::NIL);
+    assert!(!process.status_notify_pending);
+    assert!(process.live_io().child_stdout().is_none());
+}
 #[cfg(windows)]
 #[test]
 fn module_pipe_service_polling_is_nonblocking_before_write_and_services_data() {
@@ -17582,9 +17623,9 @@ fn the_child_status_record_is_the_waits_work_and_maybe_quit_never_does_it() {
         std::thread::yield_now();
     }
     assert!(
-        safe_points > 1000,
-        "the spin must actually reach the safe point many times, or it \
-         asserts nothing; reached it {safe_points} times"
+        safe_points >= 2000,
+        "the deterministic safe-point probe must reach at least 2000 visits; \
+         reached it {safe_points} times"
     );
 
     let after_spin =
@@ -18521,7 +18562,8 @@ fn a_just_this_one_wait_notifies_another_childs_sentinel_like_gnu() {
 fn a_sigchld_recorded_child_reports_not_running_at_the_next_send_like_gnu() {
     crate::test_utils::init_test_tracing();
     let mut eval = crate::test_utils::runtime_startup_context();
-    let sh = find_bin("sh");
+    let sh =
+        crate::emacs_core::fileio::host_path_to_lisp_file_name_string(Path::new(&find_bin("sh")));
 
     let result = eval_one_in_context(
         &mut eval,

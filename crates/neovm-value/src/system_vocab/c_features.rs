@@ -127,7 +127,7 @@ pub fn gnu_c_features() -> [GnuCFeature; 30] {
             gnu_site: "src/thread.c:1293",
             gnu_guard: BuildOption("THREADS_ENABLED"),
             here: Implemented {
-                by: "crates/neovm-core/src/emacs_core/runtime/threads/mod.rs -- real OS threads, \
+                by: "crates/neovm-eval/src/emacs_core/runtime/threads/mod.rs -- real OS threads, \
                      make-thread/make-mutex/condition-variable",
             },
         },
@@ -180,7 +180,7 @@ pub fn gnu_c_features() -> [GnuCFeature; 30] {
             gnu_guard: BuildOption("HAVE_W32NOTIFY"),
             here: if cfg!(target_os = "windows") {
                 Implemented {
-                    by: "crates/neovm-core/src/emacs_core/lisp/native/builtins/file_notify/platform/windows -- \
+                    by: "crates/neovm-eval/src/emacs_core/lisp/native/builtins/file_notify/platform/windows/mod.rs -- \
                          w32notify-add-watch/-rm-watch/-valid-p over an explicit \
                          ReadDirectoryChangesW adapter, with GNU-compatible event shapes",
                 }
@@ -218,7 +218,7 @@ pub fn gnu_c_features() -> [GnuCFeature; 30] {
             gnu_guard: BuildOption("HAVE_KQUEUE"),
             here: if cfg!(target_os = "macos") {
                 Implemented {
-                    by: "crates/neovm-core/src/emacs_core/lisp/native/builtins/file_notify/platform/macos/mod.rs -- \
+                    by: "crates/neovm-eval/src/emacs_core/lisp/native/builtins/file_notify/platform/macos/mod.rs -- \
                          kqueue-add-watch/-rm-watch/-valid-p over `rustix' typed kqueue \
                          vnode flags plus GNU-style directory snapshot diffs (the mirror of \
                          src/kqueue.c:338,475,505); GNU's macOS default is \
@@ -238,7 +238,7 @@ pub fn gnu_c_features() -> [GnuCFeature; 30] {
             gnu_guard: BuildOption("HAVE_INOTIFY"),
             here: if cfg!(target_os = "linux") {
                 Implemented {
-                    by: "crates/neovm-core/src/emacs_core/lisp/native/builtins/file_notify/platform/linux/mod.rs -- \
+                    by: "crates/neovm-eval/src/emacs_core/lisp/native/builtins/file_notify/platform/linux/mod.rs -- \
                          direct typed inotify masks through the `inotify' crate; \
                          inotify-add-watch/-rm-watch/-valid-p",
                 }
@@ -425,7 +425,7 @@ pub fn gnu_c_features() -> [GnuCFeature; 30] {
             gnu_site: "src/process.c:9094",
             gnu_guard: BuildOption("subprocesses"),
             here: Implemented {
-                by: "crates/neovm-core/src/emacs_core/system/process/mod.rs -- real sockets, and \
+                by: "crates/neovm-system/src/emacs_core/system/process/mod.rs -- real sockets, and \
                      `make_network_process_subfeatures' supplies GNU's SUBFEATURES \
                      list rather than nil",
             },

@@ -358,6 +358,17 @@ fn render_frame_window_contents_reserved(
         .content_surface()
         .ok_or(FrameRenderFailure::WindowNotReady)?;
 
+    if !native_mapping.content_matches_surface() {
+        tracing::debug!(
+            frame_width = native_mapping.content_logical_size().width(),
+            frame_height = native_mapping.content_logical_size().height(),
+            surface_width = native_mapping.surface_logical_size().width(),
+            surface_height = native_mapping.surface_logical_size().height(),
+            "skipping redraw until the committed frame matches the resized surface"
+        );
+        return Err(FrameRenderFailure::AwaitingContent);
+    }
+
     let present_mapping = neomacs_display_protocol::PresentMapping::top_left_clip(
         content_surface,
         neomacs_display_protocol::PresentationExtent::new(

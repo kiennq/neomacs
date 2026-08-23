@@ -1502,7 +1502,6 @@ fn mx_view_hello_file_page_scroll_repaints_cleanly() {
 #[test]
 fn find_file_in_git_repo_shows_git_backend() {
     let (mut gnu, mut neo) = boot_pair("");
-    use_backend_only_vc_mode_line(&mut gnu, &mut neo);
 
     // Both executables visit the same file inside one harness-owned Git
     // repository, so the Git backend reaches the mode line on any machine.

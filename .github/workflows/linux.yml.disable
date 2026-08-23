@@ -25,12 +25,6 @@ jobs:
       # Record TUI casts for triage, but never pace the graded run: pacing
       # changes timing-sensitive screens and can trip the 600 s watchdog.
       NEOMACS_TUI_RECORD: on
-      NEOMACS_TUI_RECORD_DELAY_MS: "0"
-      NEOMACS_MELPA_ORACLE_EMACS: /opt/gnu-emacs-oracle/bin/emacs
-      # The release-pdump selection is defined ONCE here and read by both the
-      # verifier and the run step, so the checked selection cannot drift from
-      # the executed one.
-      RELEASE_PDUMP_FILTER: "test(batch_startup) or test(jit_observability) or test(main_stack_overflow)"
     steps:
       - name: Checkout
         uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -38,16 +32,12 @@ jobs:
       - name: Prepare workspace temp directory
         run: mkdir -p "$TMPDIR"
 
-      - name: Configure fast APT mirror
-        uses: ./.github/actions/configure-apt-mirror
-
+      - name: Download GNU reference
+        uses: ./.github/actions/download-test-assets
+        with:
+          gnu-reference: "true"
       - name: Install system dependencies (apt)
         run: scripts/ci/setup-linux.sh ecosystem
-
-      # Before the tui tests, which spawn the GNU oracle: the pinned
-      # parity reference, restored from the per-commit cache or compiled.
-      - name: Set up GNU Emacs oracle
-        uses: ./.github/actions/setup-gnu-emacs
 
       - name: Set up Rust tooling
         uses: ./.github/actions/setup-rust

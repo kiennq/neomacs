@@ -3453,11 +3453,7 @@ fn where_is_raw_sequences(
 ) -> Vec<Vec<Value>> {
     let symbol_mode = eval.symbol_mode();
     if no_menu_bindings && !noindirect && eval.symbol_mode() == SymbolMode::Bare {
-        ensure_where_is_reverse_index(eval, keymaps);
-        return eval
-            .interactive()
-            .cached_where_is_sequences(keymaps, definition)
-            .expect("where-is reverse index was just ensured");
+        return ensure_where_is_reverse_index(eval, keymaps).sequences_for(definition);
     }
 
     // GNU clears the shared reverse cache when asked to use a lookup mode for
@@ -3479,17 +3475,26 @@ fn where_is_raw_sequences(
     sequences
 }
 
-fn ensure_where_is_reverse_index(eval: &mut Context, keymaps: &[Value]) {
+fn ensure_where_is_reverse_index<'a>(
+    eval: &'a mut Context,
+    keymaps: &[Value],
+) -> &'a WhereIsReverseIndex {
     if eval
         .interactive()
         .cached_where_is_reverse_index(keymaps)
         .is_some()
     {
-        return;
+        return eval
+            .interactive()
+            .cached_where_is_reverse_index(keymaps)
+            .expect("where-is reverse index was just found");
     }
 
     let index = build_where_is_reverse_index(eval.obarray(), keymaps);
     eval.interactive_mut().install_where_is_reverse_index(index);
+    eval.interactive()
+        .cached_where_is_reverse_index(keymaps)
+        .expect("where-is reverse index was just installed")
 }
 
 fn where_is_indexed_command_remapping(
@@ -3507,14 +3512,11 @@ fn where_is_indexed_command_remapping(
             symbol_mode,
         );
     }
-    ensure_where_is_reverse_index(eval, keymaps);
+    let remapping = ensure_where_is_reverse_index(eval, keymaps).remapping_for(command);
     #[cfg(test)]
     eval.interactive_mut()
         .note_where_is_reverse_index_remapping_lookup();
-    eval.interactive()
-        .cached_where_is_reverse_index(keymaps)
-        .expect("where-is reverse index was just ensured")
-        .remapping_for(command)
+    remapping
 }
 
 /// Scan every accessible binding once and group its key sequences by command.

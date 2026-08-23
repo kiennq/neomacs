@@ -57,7 +57,6 @@ fn combo_process_filter_insert_with_markers_overlays() {
     let expect = expect_test::expect![[
         r#""OK (\"1\\n2\\n3\\n4\\n5\\n\" ((1 6 t)) t (#(\"START-END\\nProcess seq-test finished\\n\" 0 5 (kind init)) 1 6 t all init))""#
     ]];
-    // Process filter inserts text incrementally; markers must track.
     crate::common::assert_oracle_parity_expect(
         r#"(progn
   (let ((buf (generate-new-buffer " combo-pf"))

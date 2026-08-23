@@ -1,6 +1,7 @@
 //! Coverage checks for oracle parity tests.
 
 use std::collections::{BTreeSet, HashSet};
+use std::path::Path;
 
 use crate::common::live_oracle_enabled;
 use neomacs_test_env::{CanonicalEnvironment, CanonicalProfile, bounded_temp_dir};
@@ -32,8 +33,11 @@ fn run_oracle_name_dump(program: &str) -> Result<BTreeSet<String>, String> {
     .map_err(|e| format!("invalid coverage environment: {e}"))?;
 
     let mut command = environment.command(&oracle_bin);
+    command.args(["--batch", "-Q", "--eval", program]);
+    command.envs(neomacs_parity_reference::uninstalled_gnu_environment(
+        Path::new(&oracle_bin),
+    ));
     let output = command
-        .args(["--batch", "-Q", "--eval", program])
         .output()
         .map_err(|e| format!("failed to run oracle Emacs: {e}"))?;
 

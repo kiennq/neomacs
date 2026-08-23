@@ -6410,6 +6410,9 @@ fn decode_insert_file_contents(
     // makes the text mixed; the prefix scan stopped at the third CR LF and
     // called the file DOS.
     let coding = match coding_system_for_read.filter(|coding| *coding != intern("nil")) {
+        Some(coding) if coding == intern("prefer-utf-8") && has_utf8_signature(bytes) => {
+            intern("utf-8-with-signature")
+        }
         Some(coding) => coding,
         // A bare test context does not load the Lisp BOM recognizer used by
         // `set-auto-coding-function`; keep the same observable fallback.
@@ -7454,7 +7457,39 @@ pub(crate) fn builtin_insert_file_contents(
                 }
             }),
         )?;
-        eval.set_variable("last-coding-system-used", Value::from_sym_id(coding));
+        let reported_coding = match &decision {
+            ReadCodingDecision::FileNameAlist(name) if resolve_sym(*name) == "prefer-utf-8" => {
+                let coding_name = resolve_sym(coding).to_owned();
+                let base = coding_name
+                    .strip_suffix("-unix")
+                    .or_else(|| coding_name.strip_suffix("-dos"))
+                    .or_else(|| coding_name.strip_suffix("-mac"))
+                    .unwrap_or(&coding_name);
+                if matches!(
+                    base,
+                    "ascii" | "us-ascii" | "undecided" | "prefer-utf-8" | "utf-8"
+                ) {
+                    let eol = if coding_name.ends_with("-unix") {
+                        Some("unix")
+                    } else if coding_name.ends_with("-dos") {
+                        Some("dos")
+                    } else if coding_name.ends_with("-mac") {
+                        Some("mac")
+                    } else {
+                        None
+                    };
+                    eol.map(|eol| format!("prefer-utf-8-{eol}"))
+                        .unwrap_or_else(|| "prefer-utf-8".to_string())
+                } else {
+                    coding_name
+                }
+            }
+            _ => resolve_sym(coding).to_owned(),
+        };
+        eval.set_variable(
+            "last-coding-system-used",
+            Value::from_sym_id(intern(&reported_coding)),
+        );
         run_after_insert_file_pipeline(eval, visit, replace_requested, base_inserted_count)
     }));
     let inserted_char_count = match pipeline_result {

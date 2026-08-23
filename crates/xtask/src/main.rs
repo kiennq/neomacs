@@ -49,7 +49,7 @@ use std::time::Instant;
 
 use info_manuals::InfoSelection;
 use production_capabilities::ProductionCapabilities;
-#[cfg(test)]
+#[cfg(all(test, target_os = "linux"))]
 use production_capabilities::ProductionVideoBackend;
 
 type DynError = Box<dyn Error>;
@@ -1469,6 +1469,19 @@ fn run_fresh_build_pipeline(
         &loaddefs_args,
         &envs,
     )?;
+    if !options.dry_run {
+        let mut generated_loaddefs = generated_secondary_loaddefs_files(&paths.lisp_root)?;
+        generated_loaddefs.extend([
+            loaddefs_el.clone(),
+            theme_loaddefs_el.clone(),
+            paths.lisp_root.join("emacs-lisp/cl-loaddefs.el"),
+        ]);
+        for path in generated_loaddefs {
+            if path.is_file() {
+                normalize_lisp_line_endings(&path)?;
+            }
+        }
+    }
     remove_loaddefs_outputs_still_recording_a_removed_source(bytecode_plan, options, &paths)?;
 
     // GNU's plain `make` does not rebuild the tracked ldefs-boot.el: its rule
@@ -3572,6 +3585,57 @@ fn remove_primary_loaddefs_for_regeneration(
 /// survive the full regeneration.  This sweep runs after the producer has
 /// completed: the file stayed available as a loadable seed throughout the
 /// scrape, and only a file that is still stale afterwards is removed.
+fn generated_secondary_loaddefs_files(lisp_root: &Path) -> Result<Vec<PathBuf>> {
+    let mut files = Vec::new();
+    collect_secondary_loaddefs_files(lisp_root, lisp_root, &mut files)?;
+    files.sort();
+    Ok(files)
+}
+
+fn collect_secondary_loaddefs_files(
+    lisp_root: &Path,
+    current: &Path,
+    out: &mut Vec<PathBuf>,
+) -> Result<()> {
+    let entries = match fs::read_dir(current) {
+        Ok(entries) => entries,
+        Err(_) => return Ok(()),
+    };
+
+    for entry in entries {
+        let entry = entry?;
+        let path = entry.path();
+        if path.is_dir() {
+            collect_secondary_loaddefs_files(lisp_root, &path, out)?;
+        } else if is_generated_secondary_loaddefs_file(lisp_root, &path) {
+            out.push(path);
+        }
+    }
+
+    Ok(())
+}
+
+fn is_generated_secondary_loaddefs_file(lisp_root: &Path, path: &Path) -> bool {
+    let Ok(relative) = path.strip_prefix(lisp_root) else {
+        return false;
+    };
+
+    if matches!(
+        relative,
+        rel if rel == Path::new("loaddefs.el")
+            || rel == Path::new("ldefs-boot.el")
+            || rel == Path::new("theme-loaddefs.el")
+            || rel == Path::new("emacs-lisp/cl-loaddefs.el")
+    ) {
+        return false;
+    }
+
+    let Some(file_name) = path.file_name().and_then(|name| name.to_str()) else {
+        return false;
+    };
+    file_name == "loaddefs.el" || file_name.ends_with("-loaddefs.el")
+}
+
 fn remove_loaddefs_outputs_still_recording_a_removed_source(
     plan: BytecodePlan,
     options: &FreshBuildOptions,
@@ -4480,7 +4544,11 @@ fn run_compile_main(
     }
 
     if !errors.is_empty() {
-        eprintln!("  ERROR  {} files failed to byte-compile:", errors.len());
+        eprintln!(
+            "  ERROR  {} compiler invocation{} failed:",
+            errors.len(),
+            if errors.len() == 1 { "" } else { "s" }
+        );
         for e in &errors {
             eprintln!("    - {}", e);
         }
@@ -4492,7 +4560,7 @@ fn run_compile_main(
 
 fn compile_main_failure_summary(errors: &[String]) -> String {
     format!(
-        "compile-main failed to byte-compile {} file{}",
+        "compile-main failed in {} compiler invocation{}",
         errors.len(),
         if errors.len() == 1 { "" } else { "s" }
     )
@@ -4836,15 +4904,6 @@ fn run_preloaded_lisp_byte_compile_source(
     )
 }
 
-fn run_final_compile_main_source(
-    options: &FreshBuildOptions,
-    paths: &PipelinePaths,
-    envs: &[(OsString, OsString)],
-    source: &Path,
-) -> Result<()> {
-    run_byte_compile_source_with(options, compile_main_emacs(paths), envs, source)
-}
-
 fn run_byte_compile_source_with(
     options: &FreshBuildOptions,
     program: &Path,
@@ -4853,6 +4912,22 @@ fn run_byte_compile_source_with(
 ) -> Result<()> {
     let args = compile_main_args_for_source(options.native_comp, source);
     run_captured_step(options, &options.repo_root, program, &args, envs)
+}
+
+fn run_final_compile_main_source(
+    options: &FreshBuildOptions,
+    paths: &PipelinePaths,
+    envs: &[(OsString, OsString)],
+    source: &Path,
+) -> Result<()> {
+    let args = compile_main_args_for_source(options.native_comp, source);
+    run_captured_step(
+        options,
+        &options.repo_root,
+        compile_main_emacs(paths),
+        &args,
+        envs,
+    )
 }
 
 fn run_preloaded_lisp_pending_source(
@@ -5337,6 +5412,14 @@ fn restore_tracked_ldefs_boot(original: &[u8], path: &Path) -> Result<bool> {
     Ok(true)
 }
 
+fn normalize_lisp_line_endings(path: &Path) -> Result<()> {
+    let contents = fs::read_to_string(path)?;
+    if contents.contains("\r\n") {
+        fs::write(path, contents.replace("\r\n", "\n"))?;
+    }
+    Ok(())
+}
+
 const LOADDEFS_END_BOUNDARY: &str = "\n\x0c\n;;; End of scraped data";
 // GNU Emacs 31.0.90's `loaddefs-generate` prints the autoload docstring on its
 // own line (verified against the system emacs-31.0.90 binary), not the older
@@ -5447,6 +5530,8 @@ Build the GNU-shaped Neomacs runtime pipeline:
  11. neomacs byte-compiles the GNU compile-main Lisp set into .elc files
  12. neomacs exports the Org manuals, then makeinfo and install-info build the
      GNU Info manuals and info/dir (step 12 alone: `build-info`)
+
+ For dev builds, stages 5, 9, and 11 are skipped.
 
 Options:
   --bin-dir DIR       Directory containing neomacs and generated role copies

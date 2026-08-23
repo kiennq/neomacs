@@ -1,0 +1,167 @@
+name: Windows installer contract
+
+on:
+  push:
+    paths:
+      - .github/workflows/windows-installer.yml.disable
+      - assets/windows-installer.nsi
+      - scripts/generate-nsis-uninstall-include.sh
+      - scripts/compile-windows-installer.sh
+      - scripts/package-release.sh
+      - scripts/package-windows-installer.sh
+      - scripts/package-windows-installer-upgrade-fixtures.sh
+      - scripts/run-windows-installer-contract.ps1
+      - scripts/setup-windows-gstreamer.ps1
+      - scripts/test-windows-gstreamer-setup.ps1
+      - scripts/test-windows-installer.ps1
+      - scripts/test-windows-installer-upgrade.ps1
+      - crates/xtask/**
+      - scripts/vendor-windows-gstreamer-runtime.sh
+      - scripts/windows-gstreamer-env.sh
+  pull_request:
+    paths:
+      - .github/workflows/windows-installer.yml.disable
+      - assets/windows-installer.nsi
+      - scripts/generate-nsis-uninstall-include.sh
+      - scripts/compile-windows-installer.sh
+      - scripts/package-release.sh
+      - scripts/package-windows-installer.sh
+      - scripts/package-windows-installer-upgrade-fixtures.sh
+      - scripts/run-windows-installer-contract.ps1
+      - scripts/setup-windows-gstreamer.ps1
+      - scripts/test-windows-gstreamer-setup.ps1
+      - scripts/test-windows-installer.ps1
+      - scripts/test-windows-installer-upgrade.ps1
+      - crates/xtask/**
+      - scripts/vendor-windows-gstreamer-runtime.sh
+      - scripts/windows-gstreamer-env.sh
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  installer-contract:
+    name: install, upgrade, and uninstall (${{ matrix.arch }})
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - arch: x86_64
+            runner: windows-latest
+          - arch: aarch64
+            runner: windows-11-arm
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      RUST_LOG: info
+      GSTREAMER_VERSION: 1.26.9
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+
+      - name: Restore GStreamer SDK cache
+        if: matrix.arch == 'x86_64'
+        id: cache-gstreamer
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ github.workspace }}\PFiles64
+            ${{ github.workspace }}\gstreamer-msi-cache
+          key: windows-gstreamer-msvc-x86_64-${{ env.GSTREAMER_VERSION }}-v3
+
+      - name: Install GStreamer SDK
+        if: matrix.arch == 'x86_64' && steps.cache-gstreamer.outputs.cache-hit != 'true'
+        shell: pwsh
+        run: ./scripts/setup-windows-gstreamer.ps1 -Install
+
+      - name: Save GStreamer SDK cache
+        if: ${{ !cancelled() && matrix.arch == 'x86_64' && steps.cache-gstreamer.outputs.cache-hit != 'true' && hashFiles('PFiles64/gstreamer/1.0/msvc_x86_64/bin/pkg-config.exe') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ github.workspace }}\PFiles64
+            ${{ github.workspace }}\gstreamer-msi-cache
+          key: ${{ steps.cache-gstreamer.outputs.cache-primary-key }}
+
+      - name: Configure GStreamer SDK
+        if: matrix.arch == 'x86_64'
+        shell: pwsh
+        run: ./scripts/setup-windows-gstreamer.ps1
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: windows-msvc-x86_64
+
+      - name: Install NSIS
+        run: choco install nsis -y
+
+      - name: Add NSIS to PATH
+        shell: powershell
+        run: Add-Content -Path $env:GITHUB_PATH -Value "C:\Program Files (x86)\NSIS"
+
+      - name: Run fresh build
+        shell: bash
+        timeout-minutes: 150
+        run: |
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            source scripts/windows-gstreamer-env.sh
+          fi
+          cargo xtask fresh-build --release
+
+      - name: GUI smoke (launch, frame snapshot, PNG readback)
+        shell: bash
+        timeout-minutes: 10
+        run: |
+          set -x
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            source scripts/windows-gstreamer-env.sh
+          fi
+          mkdir -p gui-artifacts
+          export NEOMACS_GUI_FRAME_SNAPSHOT_JSON="$PWD/gui-artifacts/snapshot.json"
+          export NEOMACS_GUI_FRAME_SNAPSHOT_TXT="$PWD/gui-artifacts/snapshot.txt"
+          export NEOMACS_GUI_STATE_JSON="$PWD/gui-artifacts/gui-state.json"
+          export NEOMACS_DEBUG_FIRST_FRAME_READBACK=1
+          export NEOMACS_DEBUG_SURFACE_READBACK=1
+          export NEOMACS_DEBUG_SURFACE_READBACK_PNG="$PWD/gui-artifacts/frame.png"
+          export RUST_BACKTRACE=1
+          ./target/release/neomacs.exe -Q -l crates/neomacs-gui-tests/fixtures/startup-smoke.el \
+            > gui-artifacts/neomacs.log 2>&1 &
+          PID=$!
+          for _ in $(seq 1 60); do kill -0 "$PID" 2>/dev/null || break; sleep 1; done
+          kill "$PID" 2>/dev/null || taskkill //F //PID "$PID" 2>/dev/null || true
+          if [ -s gui-artifacts/snapshot.json ]; then
+            echo "SNAPSHOT OK"
+          else
+            echo "NO FRAME SNAPSHOT PRODUCED"; exit 1
+          fi
+
+      - name: Upload GUI smoke artifacts
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: windows-gui-smoke
+          path: gui-artifacts/
+          if-no-files-found: warn
+
+      - name: Run Windows package script
+        shell: bash
+        timeout-minutes: 20
+        run: |
+          if [ "${{ matrix.arch }}" = "x86_64" ]; then
+            source scripts/windows-gstreamer-env.sh
+          fi
+          ./scripts/package-windows-installer.sh --skip-build --no-smoke
+
+      - name: Verify Windows installer ownership contract
+        shell: pwsh
+        timeout-minutes: 10
+        run: >-
+          ./scripts/run-windows-installer-contract.ps1
+          -Architecture "${{ matrix.arch }}"
+          -ConfirmEphemeralRunner

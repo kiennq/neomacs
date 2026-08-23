@@ -20,7 +20,6 @@ pub use timing::{
     NegativeSoakReceipt, StabilityHold, assert_present_receipt_has_monotonic_clock,
     assert_projected_precedes_present, diagnostic_unix_ns_label, unique_nonce,
 };
-
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
 use std::thread;

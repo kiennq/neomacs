@@ -616,7 +616,8 @@ impl TuiSession {
         // downsamples every #RRGGBB face to an index (measured: Idx(211) for
         // Rgb(238,121,159)). GitHub runners export no COLORTERM, so pin the
         // terminal both editors see, the same way package_scenario does.
-        TuiLaunch::new(crate::gnu_oracle_program().as_os_str())
+        let program = crate::gnu_oracle_program();
+        let mut launch = TuiLaunch::new(program.as_os_str())
             .with_uncertified_startup()
             .args([
                 "-nw",
@@ -626,7 +627,11 @@ impl TuiSession {
                 QUIET_MX_SUGGESTION_EVAL,
             ])
             .env("COLORTERM", "truecolor")
-            .args(extra_args.split_whitespace())
+            .args(extra_args.split_whitespace());
+        for (name, value) in neomacs_parity_reference::uninstalled_gnu_environment(&program) {
+            launch = launch.env(name, value);
+        }
+        launch
     }
 
     /// Spawn GNU Emacs in TUI mode on a PTY whose ERASE character is ERASE.

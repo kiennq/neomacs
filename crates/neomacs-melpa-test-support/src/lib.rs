@@ -481,6 +481,11 @@ impl EmacsRuntime {
         let mut runtime = Self::new("gnu-emacs", oracle.executable_path());
         runtime.reference = Some(oracle.reference().clone());
         runtime
+            .extra_env
+            .extend(neomacs_parity_reference::uninstalled_gnu_environment(
+                &runtime.executable,
+            ));
+        runtime
     }
 
     /// Fallible version of [`Self::gnu_emacs`].
@@ -488,6 +493,11 @@ impl EmacsRuntime {
         let oracle = neomacs_test_oracle::gnu::try_gnu_oracle().map_err(str::to_owned)?;
         let mut runtime = Self::new("gnu-emacs", oracle.executable_path());
         runtime.reference = Some(oracle.reference().clone());
+        runtime
+            .extra_env
+            .extend(neomacs_parity_reference::uninstalled_gnu_environment(
+                &runtime.executable,
+            ));
         Ok(runtime)
     }
 

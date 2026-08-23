@@ -73,6 +73,7 @@ fn wait_for_doom_startup(
 }
 
 #[test]
+#[ignore = "requires a Doom checkout under HOME"]
 fn index_org_has_face_colours() {
     // This comparison mounts the shared, GNU-bootstrapped, sealed Doom
     // fixture from neomacs-infra: the tree and its bootstrap HOME are

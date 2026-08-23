@@ -498,6 +498,11 @@ fn editor_launch(
         .env_remove("EMACSLOADPATH")
         .env("TERM", "screen-256color")
         .current_dir(sandbox.root());
+    if gnu {
+        launch = launch.envs(neomacs_parity_reference::uninstalled_gnu_environment(
+            &runtime.executable,
+        ));
+    }
     for key in display_env.removed_entries() {
         launch = launch.env_remove(key);
     }

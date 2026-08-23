@@ -31,10 +31,7 @@ use neomacs_display_protocol::font::{
     FontBackendKind, FontFileAsset, FontOutlineAsset, FontReplay, FontSlantKind, ResolvedFont,
     ResolvedFontAdvance, ResolvedFontId, ResolvedFontIdentity, ResolvedGlyph,
 };
-#[cfg(test)]
-#[cfg(target_os = "linux")]
-use neovm_core::face::FontWeight;
-use neovm_core::face::{FontSlant, FontWidth};
+use neovm_core::face::{FontSlant, FontWeight, FontWidth};
 // Every map in this module is an internal cache keyed by non-adversarial data
 // (font-metrics keys, chars, family names) and looked up per char / per glyph
 // during layout. Use FxHash, not std SipHash: the per-char resolved-font and
@@ -60,6 +57,63 @@ fn platform_foundry_for_file(file: &str) -> Option<String> {
 #[cfg(all(not(test), not(target_os = "linux")))]
 fn platform_foundry_for_file(_file: &str) -> Option<String> {
     None
+}
+
+/// Build the Fontconfig-style name GNU exposes as an opened font's
+/// `full-name`.  The public Lisp font object is assembled in neovm-core, so
+/// the exact selected font must carry this value across the layout boundary
+/// instead of making that layer reconstruct it from the XLFD.
+fn fontconfig_full_name(
+    family: &str,
+    pixel_size: f32,
+    foundry: Option<&str>,
+    weight: u16,
+    slant: FontSlant,
+    width: u16,
+    scalable: bool,
+) -> Option<String> {
+    if family.is_empty() || !pixel_size.is_finite() || pixel_size <= 0.0 {
+        return None;
+    }
+
+    let mut full_name = format!("{family}:pixelsize={}", pixel_size.round().max(1.0) as u32);
+    if let Some(foundry) = foundry.filter(|foundry| !foundry.is_empty()) {
+        full_name.push_str(&format!(":foundry={foundry}"));
+    }
+    full_name.push_str(":weight=");
+    full_name.push_str(match FontWeight::from_css_weight(weight).gnu_numeric() {
+        0 => "thin",
+        40 => "ultra-light",
+        50 => "light",
+        55 => "semi-light",
+        80 => "regular",
+        100 => "medium",
+        180 => "semi-bold",
+        200 => "bold",
+        205 => "extra-bold",
+        210 => "black",
+        _ => "ultra-heavy",
+    });
+    full_name.push_str(":slant=");
+    full_name.push_str(slant.symbol_name());
+    full_name.push_str(":width=");
+    full_name.push_str(match width {
+        1 => "ultra-condensed",
+        2 => "extra-condensed",
+        3 => "condensed",
+        4 => "semi-condensed",
+        6 => "semi-expanded",
+        7 => "expanded",
+        8 => "extra-expanded",
+        9 => "ultra-expanded",
+        _ => "normal",
+    });
+    full_name.push_str(if scalable {
+        ":scalable=true"
+    } else {
+        ":scalable=false"
+    });
+    Some(full_name)
 }
 
 /// Font metrics returned for a given face configuration.
@@ -4079,17 +4133,21 @@ impl FontMetricsService {
             }
         };
         Some(SelectedFontInfo {
-            foundry: resolved.identity.file_path.as_deref().and_then(
-                #[cfg(test)]
-                |file| self.font_resolver.test_foundry_for_file(file),
-                #[cfg(not(test))]
-                platform_foundry_for_file,
-            ),
+            foundry: self.selected_file_foundry(resolved.identity.file_path.as_deref()),
             resolved,
             slant: materialized.selector_slant,
             metrics,
             glyph_code,
         })
+    }
+
+    fn selected_file_foundry(&self, file: Option<&str>) -> Option<String> {
+        file.and_then(
+            #[cfg(test)]
+            |file| self.font_resolver.test_foundry_for_file(file),
+            #[cfg(not(test))]
+            platform_foundry_for_file,
+        )
     }
 
     /// Resolve a face's primary font to an exact identity.
@@ -4354,6 +4412,15 @@ impl FontMetricsService {
         let entity_spacing = platform
             .as_ref()
             .and_then(|matched| matched.metadata.spacing);
+        // The platform-selected file/index is the primary face identity.
+        // Only the semantic fallback path needs a representative-glyph probe.
+        let platform = self.platform_primary_match(resolved_family, weight, italic, font_size);
+        let platform_foundry = platform
+            .as_ref()
+            .and_then(|matched| matched.metadata.foundry.clone());
+        let scalable = platform
+            .as_ref()
+            .map_or(true, |matched| !matched.metadata.size.is_fixed());
         let spacing = platform
             .as_ref()
             .map(|matched| matched.metadata.fixed_spacing_policy())
@@ -4466,6 +4533,17 @@ impl FontMetricsService {
                     )
                 }
             };
+        let file_foundry = self.selected_file_foundry(identity.file_path.as_deref());
+        let foundry = platform_foundry.as_deref().or(file_foundry.as_deref());
+        let full_name = fontconfig_full_name(
+            &resolved_family,
+            font_size,
+            foundry,
+            resolved_weight,
+            selector_slant,
+            stretch.to_number(),
+            scalable,
+        );
         let observed_px_metrics = platform_px_metrics
             .or_else(|| self.probe_resolved_font_metrics(&identity, None, font_size))
             .map(ObservedFontPxMetrics::Native)
@@ -4492,7 +4570,7 @@ impl FontMetricsService {
         let font = self.font_instances.intern(identity, replay, font_size, || {
             FontInstanceProperties {
                 family: opened_family,
-                full_name: None,
+                full_name,
                 postscript_name,
                 // Preserve the resolved CSS weight, not the container face's
                 // metadata weight (variable fonts; cf. `select_font_for_char`).
@@ -4551,6 +4629,15 @@ impl FontMetricsService {
         };
         let identity = matched.identity.clone();
         let selector_slant = matched.slant();
+        let full_name = fontconfig_full_name(
+            family,
+            effective_size,
+            matched.metadata.foundry.as_deref(),
+            matched.weight().unwrap_or(requested_weight),
+            selector_slant,
+            matched.metadata.width_class(),
+            !matched.metadata.size.is_fixed(),
+        );
         let replay = opened.replay();
         let glyph_advance = resolved_font_advance(
             matched.metadata.fixed_spacing_policy(),
@@ -4564,7 +4651,7 @@ impl FontMetricsService {
             .intern(identity, replay, effective_size, || {
                 FontInstanceProperties {
                     family: opened_family,
-                    full_name: None,
+                    full_name,
                     postscript_name: matched.identity.postscript_name.clone(),
                     weight: matched.weight().unwrap_or(requested_weight),
                     slant: font_slant_kind_from_platform(selector_slant),
@@ -5161,6 +5248,24 @@ impl FontMetricsService {
                     )
                 }
             };
+        let file_foundry = self.selected_file_foundry(identity.file_path.as_deref());
+        let foundry = resolved
+            .platform
+            .as_ref()
+            .and_then(|matched| matched.metadata.foundry.as_deref())
+            .or(file_foundry.as_deref());
+        let full_name = fontconfig_full_name(
+            &resolved.family,
+            font_size,
+            foundry,
+            resolved.weight,
+            selector_slant,
+            stretch.to_number(),
+            resolved
+                .platform
+                .as_ref()
+                .map_or(true, |matched| !matched.metadata.size.is_fixed()),
+        );
         let observed_px_metrics = self
             .probe_resolved_font_metrics(&identity, resolved.platform.as_ref(), font_size)
             .map(ObservedFontPxMetrics::Native)
@@ -5187,7 +5292,7 @@ impl FontMetricsService {
             self.font_instances
                 .intern(identity, replay, font_size, || FontInstanceProperties {
                     family: opened_family,
-                    full_name: None,
+                    full_name,
                     postscript_name,
                     weight: resolved.weight,
                     slant: render_slant,
@@ -5562,13 +5667,27 @@ impl FontMetricsService {
             .as_ref()
             .and_then(|matched| matched.weight())
             .unwrap_or(file_weight);
+        let file_foundry = self.selected_file_foundry(file.as_deref());
+        let foundry = platform
+            .as_ref()
+            .and_then(|matched| matched.metadata.foundry.as_deref())
+            .or(file_foundry.as_deref());
+        let full_name = fontconfig_full_name(
+            &family,
+            font_size,
+            foundry,
+            weight,
+            font_slant_from_fontdb(style),
+            stretch.to_number(),
+            true,
+        );
         let replay = swash_file_replay(&identity)?;
         let glyph_advance = resolved_font_advance(spacing, px_metrics, &replay);
         self.observe_opened_font_vertical_metrics(vertical);
         Some(self.font_instances.intern(identity, replay, font_size, || {
             FontInstanceProperties {
                 family,
-                full_name: None,
+                full_name,
                 postscript_name,
                 weight,
                 slant: font_slant_kind_from_fontdb(style),

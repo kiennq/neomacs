@@ -190,66 +190,15 @@ Prefer system packages? Download them from
 
 | Platform | Packages |
 |----------|----------|
-| **Linux** | `.deb` · `.rpm` · tarball · AppImage (x86_64, aarch64) |
-| **macOS** *(experimental)* | `.dmg` · `.zip` · `.tar.gz` (Apple Silicon) |
-| **Windows** *(experimental)* | installer `.exe` · portable `.zip` (x86_64, aarch64) |
+| **Linux x86_64** | `.deb` |
+| **Linux aarch64** | `.tar.gz` |
+| **Windows** *(experimental)* | portable `.zip` (x86_64, aarch64) |
 
-On macOS, Homebrew users can install and upgrade from the project tap; the
-cask selects the Apple Silicon or Intel build automatically and puts
-`neomacs` and `neomacsclient` on the `PATH`:
-
-```bash
-brew install --cask neomacs-core/tap/neomacs
-```
-
-On Gentoo (amd64), the community-maintained
-[`neomacs-gentoo` overlay](https://github.com/xz-dev/neomacs-gentoo) builds
-Neomacs from source as `app-editors/emacs:31-neomacs`, in a separate slot
-alongside GNU Emacs. It requires `app-eselect/eselect-repository`; the ebuild
-is currently keyworded `~amd64`, so accept that keyword for this package if
-needed before emerging:
-
-```bash
-sudo eselect repository add neomacs-gentoo git https://github.com/xz-dev/neomacs-gentoo.git
-sudo emaint sync -r neomacs-gentoo
-sudo emerge --ask app-editors/emacs:31-neomacs
-sudo eselect emacs set emacs-31-neomacs
-```
-
-The overlay maintains its own snapshots, independently of upstream release tags.
-Keep GNU Emacs installed for rollback; use `eselect emacs list` to find its
-selector and `sudo eselect emacs set <selector>` to switch back. See the
-[overlay documentation](https://github.com/xz-dev/neomacs-gentoo#known-gaps)
-for current limitations, including the lack of `emacsclient`.
+The Linux `.deb` and tarball are the full product and use the system GStreamer
+runtime for video. Windows releases are portable ZIP archives; the x86_64
+archive vendors the runtime-only GStreamer tree and excludes SDK-only files.
 
 On Windows, launch `runneomacs.exe` for the GUI without a console window.
-Installer shortcuts use this launcher. Use `neomacs.exe` from a terminal for
-`-nw`, `--batch`, redirected output, and shell exit status.
-
-For terminal, batch, and Linux container deployments, the complete application
-is also published for amd64 and arm64 on
-[`evalexec/neomacs`](https://hub.docker.com/r/evalexec/neomacs) and
-[`ghcr.io/eval-exec/neomacs`](https://github.com/eval-exec/neomacs/pkgs/container/neomacs).
-See the [Docker guide](docs/docker.md).
-
-The Linux product links the system GStreamer runtime and provides video. Every
-Linux artifact carries it: the `.deb` and `.rpm` declare the dependency, and the
-AppImage bundles that closure, though codec plugin families still come from the
-host.
-
-The `.rpm` is built inside an el9 container, so it installs on RHEL 9, Rocky,
-Alma and Fedora 43+ — a package built on Ubuntu cannot, because `rpmbuild`
-records the build host's ncurses and glibc symbol versions as requirements. See
-[releasing-linux.md](docs/releasing-linux.md).
-
-The `.deb` and the Linux tarball of v0.0.20 and earlier recorded the build
-account's uid as the owner of their files, so installing them as root (`dpkg -i`,
-a manual `tar -x` into `/usr/local`, or `install.sh --prefix` before this was
-fixed) left the dump and the Lisp tree (and, for the `.deb`,
-`/usr/bin/neomacs`) owned by that uid, rewritable by any local account holding
-it. A fixed `.deb` refuses to install over such an installation until it is
-repaired; to repair it, see
-[releasing-linux.md](docs/releasing-linux.md#repairing-an-installation-from-v0020-or-earlier).
 
 <details>
 <summary><b>Build from source</b></summary>

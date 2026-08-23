@@ -1,0 +1,76 @@
+name: gnu-reference
+
+on:
+  push:
+    tags:
+      - 'gnu-reference-*'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: gnu-reference-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-and-publish:
+    name: build and publish GNU reference
+    runs-on: ubuntu-24.04
+    timeout-minutes: 90
+    permissions:
+      contents: write
+    steps:
+      - name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 1
+
+      - name: Build and attest pinned GNU Emacs
+        uses: ./.github/actions/setup-gnu-emacs
+
+      - name: Create or update GNU reference release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          version="$(sed -n 's/^emacs_version = "\(.*\)"$/\1/p' parity-reference.toml)"
+          commit="$(sed -n 's/^mirror_commit = "\(.*\)"$/\1/p' parity-reference.toml)"
+          readonly release_tag="gnu-reference-${commit:0:11}"
+          readonly asset="gnu-emacs-${version}-linux-x86_64.tar.zst"
+          readonly checksum="${asset}.sha256"
+          if [[ $GITHUB_REF_TYPE == tag && $GITHUB_REF_NAME != "$release_tag" ]]; then
+            echo "reference tag must be $release_tag" >&2
+            exit 1
+          fi
+
+          if ! gh release view "$release_tag" --repo "$GITHUB_REPOSITORY" >/dev/null 2>&1; then
+            declare -a tag_target=(--target "$GITHUB_SHA")
+            if [[ $GITHUB_REF == "refs/tags/$release_tag" ]]; then
+              tag_target=(--verify-tag)
+            fi
+            gh release create "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              "${tag_target[@]}" \
+              --title "GNU Emacs $version reference" \
+              --notes "GNU Emacs $version ($commit). Extract at /opt/gnu-emacs-oracle."
+          fi
+
+          existing_assets="$(
+            gh release view "$release_tag" \
+              --repo "$GITHUB_REPOSITORY" \
+              --json assets \
+              --jq '.assets[].name'
+          )"
+          readonly existing_assets
+          for named_asset in "$asset" "$checksum"; do
+            if printf '%s\n' "$existing_assets" | grep -Fxq -- "$named_asset"; then
+              echo "refusing to replace immutable release asset '$named_asset' on '$release_tag'" >&2
+              exit 1
+            fi
+          done
+
+          tar --zstd -cf "$asset" -C /opt gnu-emacs-oracle
+          sha256sum "$asset" > "$checksum"
+          gh release upload "$release_tag" "$asset" "$checksum" \
+            --repo "$GITHUB_REPOSITORY"

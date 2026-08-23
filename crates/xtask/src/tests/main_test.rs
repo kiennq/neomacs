@@ -2,6 +2,53 @@ use crate::production_capabilities::CargoCapability;
 use crate::*;
 use neomacs_test_env::TestScratchDir;
 
+fn assert_test_assets_action(job: &str, runtime: bool, archive: bool) {
+    assert!(job.contains("uses: ./.github/actions/download-test-assets"));
+    if runtime {
+        assert!(job.contains("runtime: \"true\""));
+    } else {
+        assert!(!job.contains("runtime:"));
+    }
+    if archive {
+        assert!(job.contains("archive: \"true\""));
+    } else {
+        assert!(!job.contains("archive:"));
+    }
+    assert!(!job.contains("actions/download-artifact@"));
+    assert!(!job.contains("*download_test_runtime"));
+    assert!(!job.contains("*unpack_test_runtime"));
+    assert!(!job.contains("*download_workspace_test_archive"));
+}
+
+fn assert_gnu_reference_action(job: &str, enabled: bool) {
+    if enabled {
+        assert!(job.contains("gnu-reference: \"true\""));
+    } else {
+        assert!(!job.contains("gnu-reference:"));
+    }
+}
+
+fn github_workflow_job<'a>(workflow: &'a str, name: &str) -> &'a str {
+    let marker = format!("\n  {name}:");
+    let start = workflow
+        .find(&marker)
+        .unwrap_or_else(|| panic!("workflow job {name} is missing"));
+    let tail = &workflow[start + 1..];
+    let next = tail
+        .match_indices("\n  ")
+        .find_map(|(offset, prefix)| {
+            let line = tail[offset + prefix.len()..].lines().next()?;
+            let job = line.strip_suffix(':')?;
+            (!job.is_empty()
+                && job
+                    .bytes()
+                    .all(|c| c.is_ascii_alphanumeric() || b"_-".contains(&c)))
+            .then_some(offset)
+        })
+        .unwrap_or(tail.len());
+    &tail[..next]
+}
+
 /// `perf` and `pin-reference` are launched, not linked, and the launch must
 /// not go through fresh-build's option parser (which would demand a profile).
 /// Assert the command rather than run it: executing would build another crate
@@ -196,6 +243,9 @@ fn linux_ci_setup_profiles_expose_capabilities_and_reject_unknown_profiles() {
     let build = packages("build");
     assert!(build.lines().any(|package| package == "liblcms2-dev"));
     assert!(build.lines().any(|package| package == "libncurses-dev"));
+    assert!(build.lines().any(|package| package == "libdbus-1-dev"));
+    assert!(build.lines().any(|package| package == "dbus"));
+    assert!(build.lines().any(|package| package == "fonts-noto-core"));
     assert!(
         build
             .lines()
@@ -203,18 +253,42 @@ fn linux_ci_setup_profiles_expose_capabilities_and_reject_unknown_profiles() {
     );
     assert!(!build.lines().any(|package| package == "emacs-nox"));
 
+    let display = packages("display");
+    assert!(display.lines().any(|package| package == "fontconfig"));
+
+    let no_gstreamer = packages("build-no-gstreamer");
+    assert!(
+        no_gstreamer
+            .lines()
+            .any(|package| package == "liblcms2-dev")
+    );
+    assert!(
+        !no_gstreamer
+            .lines()
+            .any(|package| package.contains("gstreamer"))
+    );
+
     let oracle = packages("oracle");
     for package in ["liblcms2-dev", "libfaketime"] {
         assert!(oracle.lines().any(|candidate| candidate == package));
     }
+    assert!(!oracle.lines().any(|package| package == "emacs-nox"));
 
-    // GNU Emacs is never an apt package: the apt emacs-nox (29.3 on
-    // ubuntu-24.04) version-skews against the Emacs 31 reference the lisp
-    // tree and parity-reference.toml track.  Every GNU-vs-Neomacs comparison
-    // runs the build that .github/actions/setup-gnu-emacs installs.
+    // GNU Emacs is never an apt package: apt emacs-nox version-skews against
+    // the Emacs 31 reference tracked by parity-reference.toml. GNU comparisons
+    // use the extracted reference installed by
+    // .github/actions/download-test-assets.
     // Every profile setup-linux.sh defines. `--list` exits non-zero on an
     // unknown profile, so this list and the script's case arms must agree.
-    for profile in ["build", "oracle", "ecosystem", "release"] {
+    for profile in [
+        "build",
+        "build-no-gstreamer",
+        "oracle",
+        "ecosystem",
+        "fonts",
+        "display",
+        "release",
+    ] {
         assert!(
             !packages(profile)
                 .lines()
@@ -226,6 +300,13 @@ fn linux_ci_setup_profiles_expose_capabilities_and_reject_unknown_profiles() {
     let ecosystem = packages("ecosystem");
     for package in [
         "gnupg",
+        "libgtk-3-0t64",
+        "libjansson4",
+        "libharfbuzz0b",
+        "libtree-sitter0",
+        "libsqlite3-0",
+        "libgnutls30t64",
+        "libpng16-16t64",
         "xvfb",
         "xauth",
         "x11-utils",
@@ -235,6 +316,30 @@ fn linux_ci_setup_profiles_expose_capabilities_and_reject_unknown_profiles() {
     ] {
         assert!(ecosystem.lines().any(|candidate| candidate == package));
     }
+    assert!(!ecosystem.lines().any(|package| package == "emacs-nox"));
+
+    let script = fs::read_to_string(&script).expect("Linux CI setup script");
+    let nerd_font_url = "https://raw.githubusercontent.com/ryanoasis/nerd-fonts/v3.4.0/patched-fonts/JetBrainsMono/Ligatures/Regular/JetBrainsMonoNerdFont-Regular.ttf";
+    assert!(script.contains(nerd_font_url));
+    assert!(script.contains("0ec29a68b539ece7078fc714cebff0c0accb2f4948f8f7963d9f5e86633b12d9"));
+    assert!(script.contains("/usr/local/share/fonts/neomacs"));
+    assert!(script.contains("fc-cache"));
+    assert!(script.contains("JetBrainsMono Nerd Font:charset=f48a"));
+    assert!(script.contains("display)\n        requires_nerd_font=true"));
+    assert_eq!(script.matches("requires_nerd_font=true").count(), 2);
+    assert!(script.contains("if $requires_nerd_font; then"));
+    assert!(!build.contains(nerd_font_url));
+    assert!(!oracle.contains(nerd_font_url));
+    assert!(script.contains("NEOMACS_MELPA_ORACLE_EMACS"));
+    assert!(script.contains("--batch --quick"));
+    assert!(!script.contains("emacs --batch --quick"));
+    assert!(script.contains("oracle)"));
+    assert!(script.contains("requires_emacs=false"));
+    assert!(script.contains("requires_emacs=true"));
+    for variable in ["EMACSDATA", "EMACSDOC", "EMACSPATH", "EMACSLOADPATH"] {
+        assert!(script.contains(variable));
+    }
+    assert!(script.contains("if [[ -z ${NEOMACS_MELPA_ORACLE_EMACS:-} ]]"));
 
     let release = packages("release");
     for package in ["rpm", "binutils", "cpio", "file"] {
@@ -446,6 +551,35 @@ fn gnu_oracle_ci_action_wires_the_shared_recipes_and_profile() {
         build_recipe.contains("profile=linux-gtk3"),
         "the Linux recipe must select linux-gtk3"
     );
+}
+
+#[test]
+fn melpa_preflight_scopes_uninstalled_gnu_paths_to_the_gnu_probe() {
+    let script = fs::read_to_string(
+        PathBuf::from(env!("CARGO_WORKSPACE_DIR")).join("scripts/melpa-infra-preflight.sh"),
+    )
+    .expect("MELPA infrastructure preflight script");
+
+    assert!(script.contains("if [[ $label == gnu-emacs"));
+    for variable in ["EMACSDATA", "EMACSDOC", "EMACSPATH", "EMACSLOADPATH"] {
+        assert!(script.contains(variable));
+    }
+    assert!(script.contains("\"${runtime_environment[@]}\""));
+}
+
+#[test]
+fn release_profile_balances_optimization_and_build_parallelism() {
+    let workspace_manifest = include_str!(concat!(env!("CARGO_WORKSPACE_DIR"), "/Cargo.toml"));
+    let release_profile = workspace_manifest
+        .split_once("[profile.release]")
+        .expect("workspace must define a release profile")
+        .1
+        .split("\n[")
+        .next()
+        .unwrap();
+
+    assert!(release_profile.contains("lto = \"thin\""));
+    assert!(release_profile.contains("codegen-units = 4"));
 }
 
 #[test]
@@ -1096,8 +1230,8 @@ fn workspace_profiles_preserve_shipping_fast_and_oracle_contracts() {
         .collect::<std::collections::BTreeSet<_>>()
     );
     let release = &profiles["release"];
-    assert_eq!(release["lto"].as_str(), Some("fat"));
-    assert_eq!(release["codegen-units"].as_integer(), Some(1));
+    assert_eq!(release["lto"].as_str(), Some("thin"));
+    assert_eq!(release["codegen-units"].as_integer(), Some(4));
     assert_eq!(release["opt-level"].as_integer(), Some(3));
     assert_eq!(release["incremental"].as_bool(), Some(false));
     assert_eq!(release["debug"].as_bool(), Some(false));
@@ -1459,6 +1593,8 @@ fn initial_cargo_build_passes_webview_when_requested() {
             OsString::from("--features"),
             OsString::from(if cfg!(target_os = "linux") {
                 "video,webview"
+            } else if cfg!(windows) {
+                "webview,windows-tools"
             } else {
                 "webview"
             }),
@@ -2791,17 +2927,17 @@ fn compile_main_sources_follow_gnu_no_byte_compile_filter() {
 }
 
 #[test]
-fn compile_main_failure_summary_reports_failed_file_count() {
+fn compile_main_failure_summary_reports_failed_invocation_count() {
     assert_eq!(
         compile_main_failure_summary(&["/repo/lisp/simple.el".to_string()]),
-        "compile-main failed to byte-compile 1 file"
+        "compile-main failed in 1 compiler invocation"
     );
     assert_eq!(
         compile_main_failure_summary(&[
             "/repo/lisp/simple.el".to_string(),
             "/repo/lisp/calendar/calendar.el".to_string(),
         ]),
-        "compile-main failed to byte-compile 2 files"
+        "compile-main failed in 2 compiler invocations"
     );
 }
 
@@ -2890,6 +3026,17 @@ fn validate_primary_loaddefs_rejects_crlf_output_as_a_gnu_mismatch() {
 }
 
 #[test]
+fn normalize_lisp_line_endings_rewrites_crlf() {
+    let tempdir = test_temp_dir();
+    let path = tempdir.join("loaddefs.el");
+    fs::write(&path, b"first\r\nsecond\r\n").unwrap();
+
+    normalize_lisp_line_endings(&path).unwrap();
+
+    assert_eq!(fs::read(&path).unwrap(), b"first\nsecond\n");
+}
+
+#[test]
 fn validate_primary_loaddefs_rejects_moved_docstring_layout() {
     let contents = "\
 ;;; loaddefs.el --- generated
@@ -2936,48 +3083,6 @@ fn compile_first_args_match_gnu_native_shape() {
             OsString::from("-f"),
             OsString::from("batch-byte-compile"),
             OsString::from("/tmp/macroexp.el"),
-        ]
-    );
-}
-
-#[test]
-fn compile_main_args_match_gnu_non_native_shape() {
-    let args = compile_main_args_for_source(false, Path::new("/tmp/simple.el"));
-    assert_eq!(
-        args,
-        vec![
-            OsString::from("--batch"),
-            OsString::from("--no-site-file"),
-            OsString::from("--no-site-lisp"),
-            OsString::from("--eval"),
-            OsString::from("(setq load-prefer-newer t byte-compile-warnings 'all)"),
-            OsString::from("--eval"),
-            OsString::from("(setq org--inhibit-version-check t)"),
-            OsString::from("-f"),
-            OsString::from("batch-byte-compile"),
-            OsString::from("/tmp/simple.el"),
-        ]
-    );
-}
-
-#[test]
-fn compile_main_args_match_gnu_native_shape() {
-    let args = compile_main_args_for_source(true, Path::new("/tmp/simple.el"));
-    assert_eq!(
-        args,
-        vec![
-            OsString::from("--batch"),
-            OsString::from("--no-site-file"),
-            OsString::from("--no-site-lisp"),
-            OsString::from("--eval"),
-            OsString::from("(setq load-prefer-newer t byte-compile-warnings 'all)"),
-            OsString::from("--eval"),
-            OsString::from("(setq org--inhibit-version-check t)"),
-            OsString::from("-l"),
-            OsString::from("comp"),
-            OsString::from("-f"),
-            OsString::from("batch-byte+native-compile"),
-            OsString::from("/tmp/simple.el"),
         ]
     );
 }
@@ -3297,9 +3402,14 @@ fn executable_name_uses_platform_suffix() {
 fn cargo_program_uses_path_lookup() {
     let cargo = cargo_program();
     assert!(cargo.is_absolute(), "{}", cargo.display());
-    assert_eq!(
-        cargo.file_name().unwrap(),
-        executable_name("cargo").as_str()
+    assert!(
+        cargo
+            .file_name()
+            .unwrap()
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&executable_name("cargo")),
+        "path lookup returned an unexpected cargo executable: {}",
+        cargo.display()
     );
 }
 
@@ -3314,9 +3424,15 @@ fn resolve_program_on_path_returns_absolute_path_from_path() {
     );
     fs::write(&cargo, "").unwrap();
 
-    assert_eq!(
-        resolve_program_on_path("cargo", Some(bin.as_os_str()), Path::new("/unused")).unwrap(),
-        cargo
+    let resolved =
+        resolve_program_on_path("cargo", Some(bin.as_os_str()), Path::new("/unused")).unwrap();
+    assert!(
+        resolved
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&cargo.to_string_lossy()),
+        "path lookup returned {} instead of {}",
+        resolved.display(),
+        cargo.display()
     );
 }
 
@@ -3330,9 +3446,15 @@ fn resolve_program_on_path_uses_pathext_before_extensionless_files() {
     let gunzip_exe = bin.join("gunzip.exe");
     fs::write(&gunzip_exe, "").unwrap();
 
-    assert_eq!(
-        resolve_program_on_path("gunzip", Some(bin.as_os_str()), Path::new("/unused")).unwrap(),
-        gunzip_exe
+    let resolved =
+        resolve_program_on_path("gunzip", Some(bin.as_os_str()), Path::new("/unused")).unwrap();
+    assert!(
+        resolved
+            .to_string_lossy()
+            .eq_ignore_ascii_case(&gunzip_exe.to_string_lossy()),
+        "PATHEXT lookup returned {} instead of {}",
+        resolved.display(),
+        gunzip_exe.display()
     );
 }
 
@@ -5532,4 +5654,164 @@ fn real_workspace_bootstrap_fingerprint_covers_compiler_macros_and_excludes_gene
             "ordinary leaf Lisp file {leaf} must stay incremental (not in bootstrap set)"
         );
     }
+}
+
+#[test]
+fn github_actions_exposes_only_fork_active_workflows() {
+    let workflow_dir = Path::new(env!("CARGO_WORKSPACE_DIR")).join(".github/workflows");
+    let mut active = fs::read_dir(workflow_dir)
+        .expect("workflow directory")
+        .filter_map(|entry| entry.ok())
+        .map(|entry| entry.path())
+        .filter(|path| {
+            matches!(
+                path.extension().and_then(|extension| extension.to_str()),
+                Some("yml" | "yaml")
+            )
+        })
+        .filter_map(|path| {
+            path.file_name()
+                .map(|name| name.to_string_lossy().into_owned())
+        })
+        .collect::<Vec<_>>();
+    active.sort();
+
+    assert_eq!(
+        active,
+        ["ci.yml", "gnu-reference.yml", "release.yml", "sync.yml"]
+    );
+}
+
+#[test]
+fn ci_native_file_notify_jobs_use_shared_build_dependencies() {
+    let workflow = include_str!(concat!(
+        env!("CARGO_WORKSPACE_DIR"),
+        "/.github/workflows/ci.yml"
+    ));
+
+    for job_name in ["native-file-notify", "file-notify-public-ert"] {
+        let job = github_workflow_job(workflow, job_name);
+        assert!(
+            job.contains("uses: ./.github/actions/install-build-deps"),
+            "{job_name} must provision the shared build dependencies"
+        );
+    }
+}
+
+#[test]
+fn ci_uses_one_release_fast_shared_artifact_producer() {
+    let workflow = include_str!(concat!(
+        env!("CARGO_WORKSPACE_DIR"),
+        "/.github/workflows/ci.yml"
+    ));
+
+    assert!(workflow.contains("\n  neomacs-test-artifacts:\n"));
+    assert!(!workflow.contains("\n  neomacs-workspace-test-archive:\n"));
+    assert!(!workflow.contains("\n  neomacs-test-runtime:\n"));
+    assert!(!workflow.contains("--minimal"));
+    assert!(!workflow.contains("neomacs-minimal"));
+
+    let producer = github_workflow_job(workflow, "neomacs-test-artifacts");
+    let compact = producer.split_whitespace().collect::<Vec<_>>().join(" ");
+    for setting in [
+        "cache-shared-key: linux-x86_64-release-fast",
+        "cache-workspace-crates: true",
+        "cache-save-if: ${{ github.ref == 'refs/heads/main' }}",
+        "install-nextest: true",
+        "NEOMACS_BUILD_PROFILE: release-fast",
+        "neomacs-test-runtime-linux-x86_64",
+        "neomacs-workspace-tests-nextest-archive-linux-x86_64",
+    ] {
+        assert!(producer.contains(setting), "producer is missing {setting}");
+    }
+    assert!(compact.contains(
+        "cargo build -p neomacs --features video,neomacs-layout-engine/freetype-bundled --profile release-fast"
+    ));
+    assert!(compact.contains(
+        "cargo xtask fresh-build --profile release-fast --features neomacs-layout-engine/freetype-bundled --skip-build"
+    ));
+    assert!(compact.contains("cargo nextest archive --cargo-profile release-fast --workspace"));
+    assert!(producer.contains("target/release-fast/neomacs"));
+    assert!(!producer.contains("target/release/neomacs"));
+    assert!(!producer.contains("CARGO_PROFILE_RELEASE_"));
+    assert!(!producer.contains("RUSTFLAGS:"));
+    assert_eq!(
+        producer
+            .matches("uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a")
+            .count(),
+        2,
+        "both shared artifacts must use the current upload-artifact pin"
+    );
+
+    let runtime_package = producer
+        .find("tar czf neomacs-test-runtime-linux-x86_64.tar.gz")
+        .expect("producer must package the shared runtime");
+    let workspace_archive = producer
+        .find("cargo nextest archive")
+        .expect("producer must archive workspace tests");
+    assert!(
+        runtime_package < workspace_archive,
+        "runtime packaging must precede workspace nextest archiving"
+    );
+}
+
+#[test]
+fn ci_inlines_server_supporting_core_oracle_tui_matrix() {
+    let workflow = include_str!(concat!(
+        env!("CARGO_WORKSPACE_DIR"),
+        "/.github/workflows/ci.yml"
+    ));
+    let shards = github_workflow_job(workflow, "neomacs-sharded-tests");
+
+    assert!(shards.contains("needs: [neomacs-test-artifacts, gnu-emacs-oracle]"));
+    assert!(shards.contains("runs-on: ubuntu-24.04"));
+    assert!(shards.contains("suite: [core, oracle, tui]"));
+    assert!(shards.contains(
+        "partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]"
+    ));
+    for filter in [
+        "package(neovm-core)",
+        "package(neovm-oracle-tests)",
+        "package(neomacs-tui-tests)",
+    ] {
+        assert!(shards.contains(filter));
+    }
+    assert!(shards.contains("--partition slice:${{ matrix.partition }}/20"));
+    assert_test_assets_action(shards, true, true);
+    assert!(shards.contains("NEOMACS_TUI_NEOMACS_BIN"));
+    assert!(!workflow.contains("uses: ./.github/workflows/"));
+}
+
+#[test]
+fn ci_no_gstreamer_lane_uses_no_default_features_contract() {
+    let workflow = include_str!(concat!(
+        env!("CARGO_WORKSPACE_DIR"),
+        "/.github/workflows/ci.yml"
+    ));
+    let job = github_workflow_job(workflow, "linux-no-gstreamer-startup");
+
+    assert!(job.contains("cargo check -p neomacs --no-default-features"));
+    assert!(job.contains("cargo nextest run -p neovm-core --no-default-features"));
+    assert!(job.contains("disabled_build_exposes_only_gnu_capability_probes"));
+    assert!(job.contains("install-nextest: true"));
+    assert!(!job.contains("--minimal"));
+}
+
+#[test]
+fn shared_test_asset_action_downloads_release_fast_runtime() {
+    let action = fs::read_to_string(
+        PathBuf::from(env!("CARGO_WORKSPACE_DIR"))
+            .join(".github/actions/download-test-assets/action.yml"),
+    )
+    .expect("shared test asset action");
+
+    assert!(action.contains("target/release-fast/neomacs"));
+    assert!(action.contains("target/release-fast/neomacs.pdump"));
+    assert!(action.contains("target/release-fast/neomacsclient"));
+    assert!(action.contains("target/release-fast/neomacs.fresh-build-stamp"));
+    assert!(action.contains("neomacs-test-runtime-linux-x86_64"));
+    assert!(action.contains("neomacs-workspace-tests-nextest-archive-linux-x86_64"));
+    assert!(action.contains("gnu-reference:"));
+    assert!(action.contains("uses: ./.github/actions/setup-gnu-emacs"));
+    assert!(!action.contains("gnu-reference-0ee48ac4df2"));
 }

@@ -1294,6 +1294,7 @@ impl Context {
             ModeLineUpdateTarget::AllBuffers => true,
         };
         if !has_mode_line_to_update {
+            self.invalidate_redisplay();
             return;
         }
 

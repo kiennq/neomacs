@@ -1,0 +1,929 @@
+name: ci
+
+on:
+  push:
+    branches:
+      - main
+  pull_request:
+    branches:
+      - main
+  workflow_dispatch:
+  schedule:
+    - cron: "17 5 * * 0"
+
+concurrency:
+  group: ci-${{ github.ref }}
+  cancel-in-progress: true
+
+permissions:
+  contents: read
+
+jobs:
+  workflow-lint:
+    name: GitHub Actions workflow lint
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - &checkout
+        name: Checkout
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+
+      - name: Set up Go
+        uses: actions/setup-go@b7ad1dad31e06c5925ef5d2fc7ad053ef454303e # v7.0.0
+        with:
+          go-version: stable
+
+      - name: Run actionlint
+        run: go run github.com/rhysd/actionlint/cmd/actionlint@v1.7.12 .github/workflows/*.yml
+
+      - name: Test release workflow contract
+        run: python scripts/test-release-workflow.py
+
+      - name: Lint release shell contracts
+        run: |
+          shellcheck -x \
+            scripts/check-native-font-boundaries.sh \
+            scripts/lib/macos-macho.sh \
+            scripts/vendor-macos-runtime.sh \
+            scripts/test-macos-dependency-closure.sh \
+            scripts/package-release.sh \
+            scripts/package-appimage.sh \
+            scripts/package-deb.sh \
+            scripts/package-rpm.sh \
+            scripts/test-linux-release-artifacts.sh \
+            scripts/ci/setup-linux.sh \
+            scripts/vendor-windows-gstreamer-runtime.sh \
+            scripts/windows-gstreamer-env.sh
+          bash -n \
+            scripts/check-native-font-boundaries.sh \
+            scripts/lib/macos-macho.sh \
+            scripts/vendor-macos-runtime.sh \
+            scripts/test-macos-dependency-closure.sh \
+            scripts/vendor-windows-gstreamer-runtime.sh \
+            scripts/windows-gstreamer-env.sh
+
+      - name: Check native font dependency boundaries
+        run: ./scripts/check-native-font-boundaries.sh
+
+      # The dependency closure is pure path logic over otool output, so it is
+      # testable with stub tools on Linux.  Running it here means a regression
+      # is caught in seconds on every push instead of by a macOS release job
+      # forty minutes in.
+      - name: Test macOS dependency closure contract
+        run: ./scripts/test-macos-dependency-closure.sh
+
+  fmt:
+    name: cargo fmt
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - *checkout
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          # cargo fmt does not compile: a build cache here is ~180 MiB per
+          # platform for no reuse, against a shared 10 GiB repo limit.
+          cache: "false"
+          cache-key: ci-fmt
+
+      - name: cargo fmt
+        run: |
+          cargo fmt --all --check
+          cargo fmt --manifest-path crates/neovm-core/fuzz/Cargo.toml --check
+
+  cargo-deny:
+    name: cargo deny
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 15
+    steps:
+      - *checkout
+
+      - name: Check advisories, licenses, bans, and sources
+        uses: EmbarkStudios/cargo-deny-action@3c6349835b2b7b196a839186cb8b78e02f7b5f25 # v2
+        with:
+          command: check
+          arguments: --all-features
+          command-arguments: --hide-inclusion-graph
+
+  check:
+    name: cargo check workspace (${{ matrix.label }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04-arm
+            label: linux-aarch64
+          - runner: macos-latest
+            label: macos-aarch64
+          - runner: windows-latest
+            label: windows-msvc-x86_64
+          - runner: windows-11-arm
+            label: windows-msvc-aarch64
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      GSTREAMER_VERSION: 1.26.9
+    steps:
+      - *checkout
+
+      - &install_linux_deps
+        name: Install Linux system dependencies
+        if: runner.os == 'Linux'
+        run: scripts/ci/setup-linux.sh build
+
+      - name: Install macOS system dependencies
+        if: runner.os == 'macOS'
+        run: brew install pkg-config
+      - name: Restore GStreamer SDK cache
+        if: runner.os == 'Windows' && matrix.label == 'windows-msvc-x86_64'
+        id: cache-gstreamer
+        uses: actions/cache/restore@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ github.workspace }}\PFiles64
+            ${{ github.workspace }}\gstreamer-msi-cache
+          key: windows-gstreamer-msvc-x86_64-${{ env.GSTREAMER_VERSION }}-v3
+
+      - name: Install and configure GStreamer SDK
+        if: runner.os == 'Windows' && matrix.label == 'windows-msvc-x86_64'
+        shell: pwsh
+        run: ./scripts/setup-windows-gstreamer.ps1 -Install
+
+      - name: Run Windows GStreamer setup contract
+        if: runner.os == 'Windows' && matrix.label == 'windows-msvc-x86_64'
+        shell: pwsh
+        run: ./scripts/test-windows-gstreamer-setup.ps1
+
+      - name: Save GStreamer SDK cache
+        if: ${{ !cancelled() && runner.os == 'Windows' && matrix.label == 'windows-msvc-x86_64' && steps.cache-gstreamer.outputs.cache-hit != 'true' && hashFiles('PFiles64/gstreamer/1.0/msvc_x86_64/bin/pkg-config.exe') != '' }}
+        uses: actions/cache/save@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: |
+            ${{ github.workspace }}\PFiles64
+            ${{ github.workspace }}\gstreamer-msi-cache
+          key: ${{ steps.cache-gstreamer.outputs.cache-primary-key }}
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-check-${{ matrix.label }}
+          cache-shared-key: ${{ matrix.label }}-dev
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: ${{ matrix.label == 'windows-msvc-x86_64' }}
+
+      - name: cargo check workspace (Unix)
+        if: runner.os != 'Windows'
+        run: cargo check --workspace --all-targets
+
+      - name: cargo check workspace (Windows)
+        if: runner.os == 'Windows'
+        shell: bash
+        run: |
+          if [ "${{ matrix.label }}" = "windows-msvc-x86_64" ]; then
+            source scripts/windows-gstreamer-env.sh
+          fi
+          cargo check --workspace --all-targets
+
+      - name: Test DirectWrite native font replay
+        if: matrix.label == 'windows-msvc-x86_64'
+        shell: bash
+        run: >-
+          cargo nextest run -p neomacs-layout-engine
+          font_backend::windows::tests
+
+  # Cross-compilation cannot exercise inotify, kqueue, or
+  # ReadDirectoryChangesW.  Keep this independent from the workspace check so
+  # an unrelated platform-only crate failure cannot skip the native runtime
+  # contract, and build only neovm-core's library test binary.
+  native-file-notify:
+    name: native file notifications (${{ matrix.label }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: ubuntu-24.04
+            label: linux-x86_64
+          - runner: macos-latest
+            label: macos-aarch64
+          - runner: windows-latest
+            label: windows-msvc-x86_64
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - *checkout
+
+      - name: Install shared native Linux build dependencies
+        if: runner.os == 'Linux'
+        uses: ./.github/actions/install-build-deps
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-file-notify-${{ matrix.label }}
+          cache-shared-key: ${{ matrix.label }}-dev
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: "true"
+
+      - name: Test native runtime contracts
+        shell: bash
+        run: >-
+          cargo nextest run -p neovm-core --lib
+          -E 'test(native_runtime_test) |
+          test(windows_set_file_times_does_not_require_content_write_access) |
+          test(windows_file_writable_p_accepts_existing_directory_forms) |
+          test(windows_copy_file_without_keep_time_refreshes_timestamps) |
+          test(copy_file_keep_time_preserves_source_modification_time) |
+          test(backup_buffer_uses_rename_when_copying_is_disabled)'
+
+  # The native Rust tests above isolate backend/thread/lifecycle failures.  A
+  # release Neomacs is still required to prove the public Lisp API, special
+  # event dispatch, timers, auto-revert, and backend agree as one system.  The
+  # Linux release runtime is already built below; build only the two other
+  # native products here instead of paying for a second Linux release link.
+  file-notify-public-ert:
+    name: GNU file notification ERT (${{ matrix.label }})
+    if: github.event_name != 'schedule'
+    runs-on: ${{ matrix.runner }}
+    timeout-minutes: 180
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - runner: macos-latest
+            label: macos-aarch64
+            binary: target/release-fast/neomacs
+          - runner: windows-latest
+            label: windows-msvc-x86_64
+            binary: target/release-fast/neomacs.exe
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      RUST_LOG: warn
+    steps:
+      - *checkout
+
+      - name: Install native host build dependencies
+        uses: ./.github/actions/install-build-deps
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-file-notify-ert-${{ matrix.label }}
+          cache-shared-key: ${{ matrix.label }}-release-fast
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+
+      - name: Build fresh release runtime
+        shell: bash
+        run: cargo xtask fresh-build --profile release-fast
+
+      # loaddefs-gen deliberately warns and continues when loading a source
+      # file fails, so a successful fresh-build exit status alone cannot catch
+      # a broken clean-tree bootstrap.  Simulate Darwin without the generated
+      # tramp-loaddefs seed and require Tramp's source-loading guard to work.
+      - name: Test clean-tree Tramp loaddefs bootstrap
+        shell: bash
+        run: >-
+          "${{ matrix.binary }}" --batch -Q
+          -L lisp/net
+          -l test/lisp/net/tramp-bootstrap-tests.el
+          -f ert-run-tests-batch-and-exit
+
+      - name: Run unchanged upstream GNU file-notify ERT suite
+        shell: bash
+        run: |
+          set -euxo pipefail
+          task_tmp="$PWD/target/file-notify-ert-tmp"
+          mkdir -p "$task_tmp"
+          if [ "$RUNNER_OS" = Windows ]; then
+            task_tmp="$(cygpath -w "$task_tmp")"
+            export REMOTE_TEMPORARY_FILE_DIRECTORY=NUL
+            export TEMP="$task_tmp"
+            export TMP="$task_tmp"
+          else
+            export REMOTE_TEMPORARY_FILE_DIRECTORY=/dev/null
+          fi
+          export TMPDIR="$task_tmp"
+          "${{ matrix.binary }}" --batch -Q \
+            -l test/lisp/filenotify-tests.el \
+            -f ert-run-tests-batch-and-exit
+
+  linux-no-gstreamer-startup:
+    name: startup without GStreamer (linux x86_64)
+    if: github.event_name != 'schedule'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 150
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      TMPDIR: ${{ github.workspace }}/tmp
+    steps:
+      - *checkout
+
+      - name: Install dependencies without GStreamer
+        run: scripts/ci/setup-linux.sh build-no-gstreamer
+
+      - name: Prove GStreamer development files are absent
+        run: '! pkg-config --exists gstreamer-1.0'
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache: "false"
+          cache-key: ci-no-gstreamer-linux-x86_64
+          install-nextest: true
+
+      - name: Check minimal capability build
+        run: cargo check -p neomacs --no-default-features
+
+      - name: Test SQLite-disabled capability surface
+        run: >-
+          cargo nextest run -p neovm-core --no-default-features
+          -E 'test(disabled_build_exposes_only_gnu_capability_probes)'
+
+  gnu-emacs-oracle:
+    name: warm the pinned GNU Emacs oracle (linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    steps:
+      - *checkout
+      - uses: ./.github/actions/setup-gnu-emacs
+
+  neomacs-test-artifacts:
+    name: shared test artifacts (linux x86_64)
+    runs-on: ubuntu-24.04
+    timeout-minutes: 180
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      TMPDIR: ${{ github.workspace }}/tmp
+    steps:
+      - *checkout
+      - &prepare_workspace_tmp
+        name: Prepare workspace temp directory
+        run: mkdir -p "$TMPDIR/nextest"
+      - name: Install Linux test dependencies
+        run: scripts/ci/setup-linux.sh release
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-test-artifacts-linux-x86_64
+          cache-shared-key: linux-x86_64-release-fast
+          cache-workspace-crates: true
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: true
+          target: x86_64-unknown-linux-gnu
+
+      - name: Check native dependency type coherence
+        run: cargo run --locked -p xtask -- check-dependency-coherence
+
+      - name: Compile release-fast binaries
+        env:
+          NEOMACS_BUILD_PROFILE: release-fast
+        run: >-
+          cargo build -p neomacs
+          --features video,neomacs-layout-engine/freetype-bundled
+          --profile release-fast
+
+      - name: Bootstrap and dump
+        run: cargo xtask fresh-build --profile release-fast --features neomacs-layout-engine/freetype-bundled --skip-build
+
+      - name: Run upstream GNU SQLite ERT suite
+        run: >-
+          target/release-fast/neomacs
+          --batch -Q
+          -l test/src/sqlite-tests.el
+          -f ert-run-tests-batch-and-exit
+
+      - name: Run unchanged upstream GNU file-notify ERT suite
+        env:
+          REMOTE_TEMPORARY_FILE_DIRECTORY: /dev/null
+        run: |
+          mkdir -p "$PWD/target/file-notify-ert-tmp"
+          TMPDIR="$PWD/target/file-notify-ert-tmp" \
+            target/release-fast/neomacs --batch -Q \
+              -l test/lisp/filenotify-tests.el \
+              -f ert-run-tests-batch-and-exit
+
+      # NEOVM_GC_STRESS collects at every allocation-bearing safe point, making
+      # missing roots deterministic instead of intermittent.
+      - name: GC-stress the optimized runtime
+        run: cargo xtask gc-stress
+
+      - name: Package shared test runtime
+        run: |
+          test -x target/release-fast/neomacs
+          test -x target/release-fast/neomacsclient
+          test -f target/release-fast/neomacs.pdump
+          test -f target/release-fast/neomacs.fresh-build-stamp
+          test -f lisp/international/charscript.el
+          test -f lisp/international/charprop.el
+          test -d etc/charsets
+          tar czf neomacs-test-runtime-linux-x86_64.tar.gz \
+            target/release-fast/neomacs \
+            target/release-fast/neomacsclient \
+            target/release-fast/neomacs.pdump \
+            target/release-fast/neomacs.fresh-build-stamp \
+            lisp \
+            etc
+
+      - name: Archive workspace tests
+        env:
+          CARGO_BUILD_JOBS: "1"
+        run: >-
+          cargo nextest archive
+          --cargo-profile release-fast
+          --workspace
+          --archive-file neomacs-workspace-tests.tar.zst
+
+      - name: Upload workspace test archive
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: neomacs-workspace-tests-nextest-archive-linux-x86_64
+          path: neomacs-workspace-tests.tar.zst
+          if-no-files-found: error
+          retention-days: 1
+
+      - name: Upload shared test runtime
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: neomacs-test-runtime-linux-x86_64
+          path: neomacs-test-runtime-linux-x86_64.tar.gz
+          if-no-files-found: error
+          retention-days: 1
+
+  neomacs-melpa-direct-windows-tests:
+    name: MELPA direct adapter Job Object contracts (windows x86_64)
+    if: github.event_name != 'schedule'
+    runs-on: windows-latest
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+    steps:
+      - *checkout
+
+      - name: Prepare workspace temp directory
+        shell: pwsh
+        run: |
+          $taskTmp = Join-Path $env:GITHUB_WORKSPACE 'tmp'
+          New-Item -ItemType Directory -Force -Path $taskTmp | Out-Null
+          "TMPDIR=$taskTmp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TMP=$taskTmp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+          "TEMP=$taskTmp" | Out-File -FilePath $env:GITHUB_ENV -Encoding utf8 -Append
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-windows-direct-adapter-x86_64
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: true
+
+      - name: Run native Windows direct adapter contracts
+        run: >-
+          cargo nextest run
+          -p neomacs-melpa-tests
+          -E 'test(/direct_windows_/)'
+          --success-output immediate
+          --no-fail-fast
+
+  neomacs-sharded-tests:
+    name: ${{ matrix.suite }} tests shard ${{ matrix.partition }}/20 (linux x86_64)
+    if: github.event_name != 'schedule'
+    needs: [neomacs-test-artifacts, gnu-emacs-oracle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: ${{ matrix.suite == 'oracle' && 120 || 60 }}
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      NEOVM_ORACLE_MODE: snapshot
+      NEOVM_BINARY_PATH: ${{ github.workspace }}/target/release-fast/neomacs
+      NEOMACS_TUI_NEOMACS_BIN: ${{ github.workspace }}/target/release-fast/neomacs
+      NEOMACS_RUNTIME_ROOT: ${{ github.workspace }}
+      TMPDIR: ${{ github.workspace }}/tmp
+      NEXTEST_FILTER: ${{ matrix.filter }}
+    strategy:
+      fail-fast: false
+      matrix:
+        suite: [core, oracle, tui]
+        partition: [1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 18, 19, 20]
+        include:
+          - suite: core
+            linux_profile: build
+            filter: package(neovm-core)
+          - suite: oracle
+            linux_profile: oracle
+            filter: package(neovm-oracle-tests)
+          - suite: tui
+            linux_profile: oracle
+            filter: package(neomacs-tui-tests)
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+
+      - name: Restore pinned GNU reference
+        uses: ./.github/actions/download-test-assets
+        with:
+          gnu-reference: ${{ matrix.suite != 'core' && 'true' || 'false' }}
+
+      - name: Install suite dependencies
+        run: scripts/ci/setup-linux.sh "${{ matrix.linux_profile }}"
+
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          # Shards only run prebuilt binaries from the downloaded archive.
+          cache: "false"
+          cache-key: ci-${{ matrix.suite }}-shards
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: true
+
+      - name: Configure libfaketime for oracle tests
+        if: matrix.suite == 'oracle'
+        run: |
+          libfaketime_so="$(dpkg -L libfaketime | grep -E '/libfaketime\.so\.1$' | head -n 1)"
+          test -n "$libfaketime_so"
+          echo "NEOVM_LIBFAKETIME_SO=$libfaketime_so" >> "$GITHUB_ENV"
+
+      - name: Download shared test assets
+        uses: ./.github/actions/download-test-assets
+        with:
+          runtime: "true"
+          archive: "true"
+
+      - name: Run nextest shard
+        run: |
+          cargo nextest run \
+            --archive-file neomacs-workspace-tests.tar.zst \
+            --extract-to "$TMPDIR/nextest" \
+            -E "$NEXTEST_FILTER" \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --partition slice:${{ matrix.partition }}/20 \
+            --no-fail-fast
+
+  neomacs-melpa-tests:
+    name: MELPA ${{ matrix.suite }} compatibility and GNU parity (linux x86_64)
+    if: github.event_name != 'schedule'
+    needs: [neomacs-test-artifacts, gnu-emacs-oracle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - suite: batch
+            filter: binary_id(=neomacs-melpa-test-support)|(binary_id(=neomacs-melpa-tests)-test(~gui_parity_tests::))
+          - suite: tui
+            filter: binary_id(=neomacs-melpa-tests::melpa_tui)
+          - suite: gui
+            filter: binary_id(=neomacs-melpa-tests)&test(~gui_parity_tests::)
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      TMPDIR: ${{ github.workspace }}/tmp
+      NEXTEST_FILTER: ${{ matrix.filter }}
+      NEOMACS_BIN: ${{ github.workspace }}/target/release-fast/neomacs
+      NEOMACS_RUNTIME_ROOT: ${{ github.workspace }}
+      NEOMACS_GUI_TEST_BACKEND: x11
+      NEOMACS_GUI_TEST_BINARY: ${{ github.workspace }}/target/release-fast/neomacs
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+      - name: Download GNU reference
+        uses: ./.github/actions/download-test-assets
+        with:
+          gnu-reference: "true"
+      - name: Install Linux ecosystem dependencies
+        run: scripts/ci/setup-linux.sh ecosystem
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-melpa-${{ matrix.suite }}
+          # Runs prebuilt binaries out of the downloaded nextest archive and
+          # never invokes rustc, so a Cargo build cache here can never be read
+          # back.  Measured: these entries were ~246 MiB each and carried the
+          # SAME content hash as each other, in a 10 GiB store whose overflow
+          # was evicting the release caches.
+          cache: "false"
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: true
+      - name: Download shared test assets
+        uses: ./.github/actions/download-test-assets
+        with:
+          runtime: "true"
+          archive: "true"
+
+      - name: Install Nix for exact MELPA test runtimes
+        uses: cachix/install-nix-action@13d8dd58da0234aa297dedd986986ccb8e7f3e24 # v31
+
+      - name: Run deterministic package ecosystem compatibility tests
+        env:
+          NEOMACS_TUI_RECORD: ${{ matrix.suite == 'tui' && 'on' || 'off' }}
+        run: |
+          cargo nextest run \
+            --archive-file neomacs-workspace-tests.tar.zst \
+            --extract-to "$TMPDIR/nextest" \
+            -E "$NEXTEST_FILTER" \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --success-output immediate \
+            --no-fail-fast
+
+      - name: Upload MELPA TUI recordings
+        if: matrix.suite == 'tui' && always()
+        uses: ./.github/actions/upload-tui-recordings
+        with:
+          artifact-name: neomacs-melpa-tui-recordings-${{ github.run_id }}
+
+  neomacs-display-tests:
+    name: display stack tests (linux x86_64)
+    if: github.event_name != 'schedule'
+    needs: neomacs-test-artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      NEOMACS_RUNTIME_ROOT: ${{ github.workspace }}
+      TMPDIR: ${{ github.workspace }}/tmp
+      NEXTEST_FILTER: "package(neomacs-display-protocol)|package(neomacs-display-runtime)|package(neomacs-layout-engine)|package(neomacs-renderer-wgpu)"
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+      - name: Install Linux display dependencies
+        if: runner.os == 'Linux'
+        run: scripts/ci/setup-linux.sh display
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-display-tests
+          # Runs prebuilt binaries out of the downloaded nextest archive and
+          # never invokes rustc, so a Cargo build cache here can never be read
+          # back.  Measured: these entries were ~246 MiB each and carried the
+          # SAME content hash as each other, in a 10 GiB store whose overflow
+          # was evicting the release caches.
+          cache: "false"
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: true
+      - name: Download shared test assets
+        uses: ./.github/actions/download-test-assets
+        with:
+          runtime: "true"
+          archive: "true"
+
+      - name: Run display stack tests
+        run: |
+          cargo nextest run \
+            --archive-file neomacs-workspace-tests.tar.zst \
+            --extract-to "$TMPDIR/nextest" \
+            --profile display \
+            -E "$NEXTEST_FILTER" \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --status-level fail \
+            --final-status-level fail \
+            --no-fail-fast
+
+  neomacs-prefix-face-tui-parity:
+    name: GNU prefix face TUI parity (linux x86_64)
+    if: github.event_name != 'schedule'
+    needs: [neomacs-test-artifacts, gnu-emacs-oracle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      TMPDIR: ${{ github.workspace }}/tmp
+      NEOMACS_TUI_NEOMACS_BIN: ${{ github.workspace }}/target/release-fast/neomacs
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+      - name: Download GNU reference
+        uses: ./.github/actions/download-test-assets
+        with:
+          gnu-reference: "true"
+      - name: Install GNU Emacs oracle dependencies
+        run: scripts/ci/setup-linux.sh oracle
+      - name: Set up test runner
+        uses: ./.github/actions/setup-rust
+        with:
+          # This job executes the archived test binary against the shared
+          # fresh-build runtime and never invokes rustc.
+          cache: "false"
+          cache-key: ci-prefix-face-tui-parity
+          install-nextest: true
+      - name: Download shared test assets
+        uses: ./.github/actions/download-test-assets
+        with:
+          runtime: "true"
+          archive: "true"
+
+      - name: Compare buffer-remapped prefix faces with GNU Emacs
+        env:
+          NEOMACS_TUI_RECORD: on
+        run: |
+          cargo nextest run \
+            --archive-file neomacs-workspace-tests.tar.zst \
+            --extract-to "$TMPDIR/nextest" \
+            -E 'package(neomacs-tui-tests) and test(~line_and_wrap_prefix_named_face_remapping_match_gnu)' \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --no-fail-fast
+
+      - name: Upload prefix-face TUI recordings
+        if: always()
+        uses: ./.github/actions/upload-tui-recordings
+        with:
+          artifact-name: neomacs-prefix-face-tui-recordings-${{ github.run_id }}
+
+  neomacs-gui-tests:
+    name: real GUI tests (linux x86_64, X11)
+    if: github.event_name != 'schedule'
+    needs: [neomacs-test-artifacts, gnu-emacs-oracle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      TMPDIR: ${{ github.workspace }}/tmp
+      NEOMACS_GUI_TEST_BACKEND: x11
+      NEOMACS_GUI_TEST_BINARY: ${{ github.workspace }}/target/release-fast/neomacs
+      NEOMACS_GUI_TEST_CLIENT_BINARY: ${{ github.workspace }}/target/release-fast/neomacsclient
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+      - name: Download GNU reference
+        uses: ./.github/actions/download-test-assets
+        with:
+          gnu-reference: "true"
+      - name: Install Linux ecosystem dependencies
+        run: scripts/ci/setup-linux.sh ecosystem
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-real-gui-tests
+          # Runs prebuilt binaries out of the downloaded nextest archive and
+          # never invokes rustc, so a Cargo build cache here can never be read
+          # back.  Measured: these entries were ~246 MiB each and carried the
+          # SAME content hash as each other, in a 10 GiB store whose overflow
+          # was evicting the release caches.
+          cache: "false"
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: true
+      - name: Download shared test assets
+        uses: ./.github/actions/download-test-assets
+        with:
+          runtime: "true"
+          archive: "true"
+
+      - name: Run real GUI tests
+        run: |
+          cargo nextest run \
+            --archive-file neomacs-workspace-tests.tar.zst \
+            --extract-to "$TMPDIR/nextest" \
+            -E 'package(neomacs-gui-tests)' \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --no-fail-fast
+
+      - name: Upload GUI diagnostics
+        if: always()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: neomacs-gui-tests-linux-x11-${{ github.run_id }}
+          path: target/neomacs-gui-tests
+          if-no-files-found: ignore
+          retention-days: 14
+
+  neomacs-melpa-live-canary:
+    name: MELPA live ecosystem canary (linux x86_64)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    needs: [neomacs-test-artifacts, gnu-emacs-oracle]
+    runs-on: ubuntu-24.04
+    timeout-minutes: 30
+    env:
+      CARGO_TERM_COLOR: always
+      RUST_BACKTRACE: 1
+      TMPDIR: ${{ github.workspace }}/tmp
+      NEOMACS_BIN: ${{ github.workspace }}/target/release-fast/neomacs
+      NEOMACS_RUNTIME_ROOT: ${{ github.workspace }}
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+      - name: Download GNU reference
+        uses: ./.github/actions/download-test-assets
+        with:
+          gnu-reference: "true"
+      - name: Install Linux ecosystem dependencies
+        run: scripts/ci/setup-linux.sh ecosystem
+      - name: Set up Rust tooling
+        uses: ./.github/actions/setup-rust
+        with:
+          cache-key: ci-melpa-live-canary
+          # Runs prebuilt binaries out of the downloaded nextest archive and
+          # never invokes rustc, so a Cargo build cache here can never be read
+          # back.  Measured: these entries were ~246 MiB each and carried the
+          # SAME content hash as each other, in a 10 GiB store whose overflow
+          # was evicting the release caches.
+          cache: "false"
+          cache-save-if: ${{ github.ref == 'refs/heads/main' }}
+          install-nextest: true
+      - name: Download shared test assets
+        uses: ./.github/actions/download-test-assets
+        with:
+          runtime: "true"
+          archive: "true"
+
+      - name: Run current MELPA ecosystem canary
+        run: |
+          cargo nextest run \
+            --archive-file neomacs-workspace-tests.tar.zst \
+            --extract-to "$TMPDIR/nextest" \
+            --run-ignored only \
+            -E 'package(neomacs-melpa-tests) and test(=live_melpa_ecosystem_installs_and_survives_restart)' \
+            --workspace-remap "$GITHUB_WORKSPACE" \
+            --success-output immediate \
+            --no-fail-fast
+
+  doom-install-compatibility:
+    name: doom install compatibility (linux x86_64)
+    if: github.event_name != 'schedule'
+    needs: neomacs-test-artifacts
+    runs-on: ubuntu-24.04
+    timeout-minutes: 60
+    env:
+      TMPDIR: ${{ github.workspace }}/tmp
+      NEOMACS_BIN: ${{ github.workspace }}/target/release-fast/neomacs
+      NEOMACS_RUNTIME_ROOT: ${{ github.workspace }}
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+      - *install_linux_deps
+      - name: Download shared test assets
+        uses: ./.github/actions/download-test-assets
+        with:
+          runtime: "true"
+
+      - name: Install unmodified Doom with Neomacs
+        run: ./scripts/test-doom-install.sh
+
+  regex-fuzz:
+    name: regex differential fuzzing (linux x86_64)
+    if: github.event_name == 'schedule' || github.event_name == 'workflow_dispatch'
+    runs-on: ubuntu-24.04
+    timeout-minutes: 45
+    permissions:
+      contents: read
+    env:
+      CARGO_TERM_COLOR: always
+      TMPDIR: ${{ github.workspace }}/tmp
+    steps:
+      - *checkout
+      - *prepare_workspace_tmp
+      - *install_linux_deps
+
+      - name: Install nightly Rust
+        uses: dtolnay/rust-toolchain@7c8d7d138f5c09cef361f8214cf96882cd029cdb # nightly
+        with:
+          toolchain: nightly
+
+      - name: Install cargo-fuzz
+        run: cargo install cargo-fuzz --version 0.13.2 --locked
+
+      - name: Restore evolving fuzz corpora
+        uses: actions/cache@55cc8345863c7cc4c66a329aec7e433d2d1c52a9 # v6.1.0
+        with:
+          path: crates/neovm-core/fuzz/corpus
+          key: regex-fuzz-corpus-${{ github.run_id }}
+          restore-keys: |
+            regex-fuzz-corpus-
+
+      - name: Fuzz Pike VM against the backtracker
+        run: |
+          cargo +nightly fuzz run regex_pike_vm \
+            --fuzz-dir crates/neovm-core/fuzz -- \
+            -max_total_time=300 -max_len=512 -timeout=10
+
+      - name: Fuzz search optimizations against exhaustive scanning
+        run: |
+          cargo +nightly fuzz run regex_search_optimizations \
+            --fuzz-dir crates/neovm-core/fuzz -- \
+            -max_total_time=300 -max_len=512 -timeout=10
+
+      - name: Upload crash artifacts
+        if: failure()
+        uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
+        with:
+          name: regex-fuzz-crashes-${{ github.run_id }}
+          path: crates/neovm-core/fuzz/artifacts
+          if-no-files-found: ignore
+          retention-days: 30

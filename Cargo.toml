@@ -409,8 +409,8 @@ wait-timeout = "0.2"
 
 [profile.release]
 # Shipping and performance code generation. Use release-fast for development.
-lto = "fat"
-codegen-units = 1
+lto = "thin"
+codegen-units = 4
 incremental = false
 opt-level = 3
 debug = false

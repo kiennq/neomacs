@@ -1,5 +1,48 @@
 use super::*;
 
+#[test]
+fn mirror_origin_accepts_https_forms() {
+    for url in [
+        "https://github.com/emacs-mirror/emacs.git",
+        "https://github.com/emacs-mirror/emacs",
+        "https://github.com/emacs-mirror/emacs.git/",
+    ] {
+        assert!(
+            is_emacs_mirror_url(url),
+            "{url} should identify the GNU mirror"
+        );
+    }
+}
+
+#[test]
+fn mirror_origin_accepts_ssh_forms() {
+    for url in [
+        "git@github.com:emacs-mirror/emacs.git",
+        "ssh://git@github.com/emacs-mirror/emacs.git",
+        "ssh://github.com/emacs-mirror/emacs",
+    ] {
+        assert!(
+            is_emacs_mirror_url(url),
+            "{url} should identify the GNU mirror"
+        );
+    }
+}
+
+#[test]
+fn mirror_origin_rejects_the_neomacs_checkout() {
+    for url in [
+        "https://github.com/kiennq/neomacs.git",
+        "git@github.com:kiennq/neomacs.git",
+        "https://github.com/emacs-mirror/emacs-fork.git",
+        "https://github.com/emacs-mirror/emacs-other",
+    ] {
+        assert!(
+            !is_emacs_mirror_url(url),
+            "{url} must not identify the GNU mirror"
+        );
+    }
+}
+
 fn manifest() -> ReferenceManifest {
     ReferenceManifest {
         schema: "1".to_string(),

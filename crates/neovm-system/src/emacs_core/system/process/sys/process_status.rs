@@ -65,3 +65,13 @@ pub(crate) fn process_is_alive(pid: i64) -> bool {
     }
     std::fs::metadata(format!("/proc/{pid}")).is_ok()
 }
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn current_process_is_alive() {
+        assert!(process_is_alive(i64::from(std::process::id())));
+    }
+}

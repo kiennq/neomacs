@@ -1319,7 +1319,11 @@ fn runtime_tree_file_spec(checkout: &Path) -> Result<String, String> {
                         root.display()
                     ));
                 }
-                files.push(relative.to_string());
+                files.push(if cfg!(windows) {
+                    relative.replace('\\', "/")
+                } else {
+                    relative.to_owned()
+                });
             }
         }
         Ok(())

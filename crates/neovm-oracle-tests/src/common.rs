@@ -1301,6 +1301,9 @@ fn run_oracle_eval_with_sandbox(
     let mut cmd = sandbox.pinned_command(&oracle_bin);
     sandbox.configure(&mut cmd);
     cmd.env(OracleEngine::ENV, OracleEngine::Gnu.as_env_value());
+    cmd.envs(neomacs_parity_reference::uninstalled_gnu_environment(
+        &oracle_bin,
+    ));
     cmd.env("EMACSNATIVELOADPATH", "/dev/null");
     let identity = WindowSystemIdentity::Gnu(gnu_window_system(sandbox, &oracle_bin));
     eval_program.configure_command(&mut cmd, identity);
