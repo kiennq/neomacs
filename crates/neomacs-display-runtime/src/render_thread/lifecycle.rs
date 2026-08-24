@@ -6,6 +6,8 @@ use super::state::{
 };
 use crate::thread_comm::InputEvent;
 use neomacs_display_protocol::frame_time::EventTime;
+#[cfg(test)]
+use neovm_core::window::GuiFrameGeometryHints;
 use std::collections::HashMap;
 use std::sync::Arc;
 use winit::event_loop::{ActiveEventLoop, ControlFlow};
@@ -186,8 +188,206 @@ impl<'a> PopupCommit<'a> {
         Self { event_loop }
     }
 }
-
 impl RenderApp {
+    pub(super) fn take_primary_realization_request(&mut self) -> bool {
+        std::mem::take(&mut self.lifecycle_flags.primary_realization_requested)
+    }
+
+    pub(super) fn create_pending_primary(&mut self, event_loop: &dyn ActiveEventLoop) {
+        let needs_native = self
+            .frame_windows
+            .primary_window()
+            .is_some_and(|ws| !ws.lifecycle.is_active());
+        if needs_native && self.gpu_startup.is_none() {
+            let (width, height, title, decorations_enabled, visibility) = {
+                let primary = self.frame_windows.primary_window().unwrap();
+                let (w, h) = primary.lifecycle.native_size();
+                let chrome = primary.lifecycle.chrome();
+                (
+                    w,
+                    h,
+                    chrome.title.clone(),
+                    chrome.decorations_enabled,
+                    primary.visibility,
+                )
+            };
+            let attrs = winit::window::WindowAttributes::default()
+                .with_title(&title)
+                .with_visible(visibility.is_visible_or_iconified())
+                .with_surface_size(window_size_from_emacs_pixels(width, height))
+                .with_decorations(decorations_enabled)
+                .with_transparent(true);
+            let attrs =
+                crate::window_chrome::WindowChromeController::prepare(attrs, decorations_enabled);
+            let attrs = crate::window_identity::apply_platform_window_identity(
+                attrs,
+                event_loop,
+                self.frame_windows.window_identity(),
+            );
+
+            tracing::info!(
+                "Render thread creating primary window: emacs_pixels={}x{} title={:?}",
+                width,
+                height,
+                title
+            );
+            // Only the first creation records it. A GPU-startup retry
+            // recreates the window at the last observed size, which Emacs
+            // has not been told about, so Emacs still assumes the first one.
+            self.requested_content_size
+                .get_or_insert(super::startup::RequestedContentSize::new(width, height));
+            match event_loop.create_window(attrs) {
+                Ok(window) => {
+                    let window: Arc<dyn winit::window::Window> = Arc::from(window);
+                    if matches!(visibility, crate::thread_comm::WindowVisibility::Iconified) {
+                        window.set_minimized(true);
+                    }
+                    NativeTextInputPolicy::for_gui_frame().apply_to_window(window.as_ref());
+                    apply_option_key_policy(window.as_ref(), self.frame_windows.option_as_alt);
+
+                    if self.clipboard.is_err() {
+                        self.clipboard = crate::clipboard::ClipboardService::for_display(
+                            event_loop.owned_display_handle(),
+                        );
+                        if let Err(err) = &self.clipboard {
+                            tracing::error!("Failed to initialize clipboard service: {err}");
+                        }
+                    }
+                    self.presentation_observer
+                        .attach_display(event_loop.owned_display_handle());
+
+                    let raw_scale_factor = window.scale_factor();
+                    let effective_scale = effective_window_scale_factor(raw_scale_factor);
+                    {
+                        let primary = self.frame_windows.primary_window_mut().unwrap();
+                        if let FrameLifecycle::Pending { scale_factor, .. } = &mut primary.lifecycle
+                        {
+                            *scale_factor = effective_scale;
+                        }
+                    }
+                    tracing::info!(
+                        "Display scale factor: raw={} effective={}",
+                        raw_scale_factor,
+                        effective_scale
+                    );
+
+                    let phys =
+                        crate::window_chrome::WindowChromeController::request_initial_content_size(
+                            window.as_ref(),
+                            decorations_enabled,
+                            window_size_from_emacs_pixels(width, height)
+                                .to_physical(raw_scale_factor),
+                        );
+                    {
+                        let primary = self.frame_windows.primary_window_mut().unwrap();
+                        if let FrameLifecycle::Pending {
+                            width: pw,
+                            height: ph,
+                            ..
+                        } = &mut primary.lifecycle
+                        {
+                            *pw = phys.width;
+                            *ph = phys.height;
+                        }
+                    }
+                    tracing::info!(
+                        "Render thread: window created (physical {}x{})",
+                        phys.width,
+                        phys.height
+                    );
+
+                    let descriptor = crate::wgpu_instance_descriptor_with_display(
+                        event_loop.owned_display_handle(),
+                    );
+                    let proxy = event_loop.create_proxy();
+                    match super::gpu_startup::PendingGpuAttempt::start(
+                        window.clone(),
+                        descriptor,
+                        proxy,
+                        neomacs_display_protocol::frame_time::observe_platform_now(),
+                    ) {
+                        Ok(pending) => {
+                            self.gpu_startup = Some(pending);
+                            self.observe_pending_content(phys);
+                        }
+                        Err(kind) => {
+                            self.startup_error = Some(super::gpu_startup::GpuStartupError {
+                                kind,
+                                choice: super::gpu_startup::StartupAdapterChoice::Ranked,
+                            });
+                        }
+                    }
+
+                    if let Some(geometry_hints) = self
+                        .frame_windows
+                        .primary_window()
+                        .unwrap()
+                        .lifecycle
+                        .geometry_hints()
+                    {
+                        apply_window_geometry_hints(window.as_ref(), geometry_hints);
+                    }
+
+                    self.window_icon.apply(
+                        0,
+                        window.as_ref(),
+                        Some(event_loop.owned_display_handle()),
+                    );
+                }
+                Err(e) => {
+                    self.startup_error = Some(super::gpu_startup::GpuStartupError {
+                        kind: super::gpu_startup::GpuStartupKind::WindowCreateFailed {
+                            detail: e.to_string(),
+                        },
+                        choice: super::gpu_startup::StartupAdapterChoice::Ranked,
+                    });
+                }
+            }
+        }
+    }
+
+    pub(super) fn handle_daemon_primary_destroyed(&mut self, emacs_frame_id: u64) -> bool {
+        if !self.lifecycle_flags.daemon_mode
+            || self.frame_windows.primary_window().is_none()
+            || self.frame_windows.primary_frame_id() != Some(emacs_frame_id)
+        {
+            return false;
+        }
+
+        self.comms
+            .send_input(InputEvent::WindowClose { emacs_frame_id });
+        self.frame_windows.take_primary_window();
+        self.frame_windows.clear_primary_mapping();
+        self.lifecycle_flags.primary_deferred = self
+            .frame_windows
+            .promote_active_secondary_to_primary()
+            .is_none();
+        self.frame_coordinator
+            .remove_window(super::frame_sched::NativeWindowId(emacs_frame_id));
+        true
+    }
+
+    #[cfg(test)]
+    pub(super) fn install_first_client_as_primary(&mut self, emacs_frame_id: u64) {
+        self.frame_windows.set_primary_pending_request(
+            emacs_frame_id,
+            800,
+            600,
+            "test".to_owned(),
+            GuiFrameGeometryHints {
+                base_width: 0,
+                base_height: 0,
+                min_width: 0,
+                min_height: 0,
+                width_inc: 1,
+                height_inc: 1,
+            },
+            crate::thread_comm::WindowVisibility::Visible,
+        );
+        self.lifecycle_flags.primary_deferred = false;
+        self.lifecycle_flags.primary_realization_requested = true;
+    }
+
     /// Display metadata is available from the native event loop independently
     /// of any editor window, surface permission, or GPU allocation.
     pub(super) fn collect_monitor_snapshot_with_tracker(
@@ -369,162 +569,11 @@ impl RenderApp {
                     .1,
                 self.frame_windows
                     .primary_window()
-                    .expect("primary window state")
-                    .chrome()
-                    .title
+                    .map_or_else(String::new, |window| window.chrome().title.clone())
             );
             self.lifecycle_flags.resumed_seen = true;
         }
-        let needs_native = self
-            .frame_windows
-            .primary_window()
-            .is_some_and(|ws| !ws.lifecycle.is_active());
-        if needs_native && self.gpu_startup.is_none() {
-            let (width, height, title, decorations_enabled, visibility) = {
-                let primary = self.frame_windows.primary_window().unwrap();
-                let (w, h) = primary.lifecycle.native_size();
-                let chrome = primary.lifecycle.chrome();
-                (
-                    w,
-                    h,
-                    chrome.title.clone(),
-                    chrome.decorations_enabled,
-                    primary.visibility,
-                )
-            };
-            let attrs = winit::window::WindowAttributes::default()
-                .with_title(&title)
-                .with_visible(visibility.is_visible_or_iconified())
-                .with_surface_size(window_size_from_emacs_pixels(width, height))
-                .with_decorations(decorations_enabled)
-                .with_transparent(true);
-            let attrs =
-                crate::window_chrome::WindowChromeController::prepare(attrs, decorations_enabled);
-            let attrs = crate::window_identity::apply_platform_window_identity(
-                attrs,
-                event_loop,
-                self.frame_windows.window_identity(),
-            );
-
-            tracing::info!(
-                "Render thread creating primary window: emacs_pixels={}x{} title={:?}",
-                width,
-                height,
-                title
-            );
-            // Only the first creation records it. A GPU-startup retry
-            // recreates the window at the last observed size, which Emacs
-            // has not been told about, so Emacs still assumes the first one.
-            self.requested_content_size
-                .get_or_insert(super::startup::RequestedContentSize::new(width, height));
-            match event_loop.create_window(attrs) {
-                Ok(window) => {
-                    let window: Arc<dyn winit::window::Window> = Arc::from(window);
-                    if matches!(visibility, crate::thread_comm::WindowVisibility::Iconified) {
-                        window.set_minimized(true);
-                    }
-                    NativeTextInputPolicy::for_gui_frame().apply_to_window(window.as_ref());
-                    apply_option_key_policy(window.as_ref(), self.frame_windows.option_as_alt);
-
-                    if self.clipboard.is_err() {
-                        self.clipboard = crate::clipboard::ClipboardService::for_display(
-                            event_loop.owned_display_handle(),
-                        );
-                        if let Err(err) = &self.clipboard {
-                            tracing::error!("Failed to initialize clipboard service: {err}");
-                        }
-                    }
-                    self.presentation_observer
-                        .attach_display(event_loop.owned_display_handle());
-
-                    let raw_scale_factor = window.scale_factor();
-                    let effective_scale = effective_window_scale_factor(raw_scale_factor);
-                    {
-                        let primary = self.frame_windows.primary_window_mut().unwrap();
-                        if let FrameLifecycle::Pending { scale_factor, .. } = &mut primary.lifecycle
-                        {
-                            *scale_factor = effective_scale;
-                        }
-                    }
-                    tracing::info!(
-                        "Display scale factor: raw={} effective={}",
-                        raw_scale_factor,
-                        effective_scale
-                    );
-
-                    let phys =
-                        crate::window_chrome::WindowChromeController::request_initial_content_size(
-                            window.as_ref(),
-                            decorations_enabled,
-                            window_size_from_emacs_pixels(width, height)
-                                .to_physical(raw_scale_factor),
-                        );
-                    {
-                        let primary = self.frame_windows.primary_window_mut().unwrap();
-                        if let FrameLifecycle::Pending {
-                            width: pw,
-                            height: ph,
-                            ..
-                        } = &mut primary.lifecycle
-                        {
-                            *pw = phys.width;
-                            *ph = phys.height;
-                        }
-                    }
-                    tracing::info!(
-                        "Render thread: window created (physical {}x{})",
-                        phys.width,
-                        phys.height
-                    );
-
-                    let descriptor = crate::wgpu_instance_descriptor_with_display(
-                        event_loop.owned_display_handle(),
-                    );
-                    let proxy = event_loop.create_proxy();
-                    match super::gpu_startup::PendingGpuAttempt::start(
-                        window.clone(),
-                        descriptor,
-                        proxy,
-                        neomacs_display_protocol::frame_time::observe_platform_now(),
-                    ) {
-                        Ok(pending) => {
-                            self.gpu_startup = Some(pending);
-                            self.observe_pending_content(phys);
-                        }
-                        Err(kind) => {
-                            self.startup_error = Some(super::gpu_startup::GpuStartupError {
-                                kind,
-                                choice: super::gpu_startup::StartupAdapterChoice::Ranked,
-                            });
-                        }
-                    }
-
-                    if let Some(geometry_hints) = self
-                        .frame_windows
-                        .primary_window()
-                        .unwrap()
-                        .lifecycle
-                        .geometry_hints()
-                    {
-                        apply_window_geometry_hints(window.as_ref(), geometry_hints);
-                    }
-
-                    self.window_icon.apply(
-                        0,
-                        window.as_ref(),
-                        Some(event_loop.owned_display_handle()),
-                    );
-                }
-                Err(e) => {
-                    self.startup_error = Some(super::gpu_startup::GpuStartupError {
-                        kind: super::gpu_startup::GpuStartupKind::WindowCreateFailed {
-                            detail: e.to_string(),
-                        },
-                        choice: super::gpu_startup::StartupAdapterChoice::Ranked,
-                    });
-                }
-            }
-        }
+        self.create_pending_primary(event_loop);
 
         self.refresh_monitor_snapshot(
             event_loop,
@@ -566,7 +615,7 @@ impl RenderApp {
         }
         if self.lifecycle_flags.is_shutting_down() {
             self.handle_exiting();
-            event_loop.exit();
+            super::startup::exit_before_native_wait(event_loop);
             return;
         }
         if let Some(pending) = self.gpu_startup.take() {
@@ -588,7 +637,7 @@ impl RenderApp {
                     // A missing loader fails closed. Keeping the window would
                     // leave a frame that never paints. main prints this once.
                     self.startup_error = Some(error);
-                    event_loop.exit();
+                    super::startup::exit_before_native_wait(event_loop);
                     return;
                 }
             }
@@ -611,7 +660,7 @@ impl RenderApp {
                 ) {
                     self.lifecycle_flags
                         .request_shutdown(super::state::RenderShutdownReason::EvaluatorShutdown);
-                    event_loop.exit();
+                    super::startup::exit_before_native_wait(event_loop);
                     return;
                 }
                 self.startup_commands.push_back(command);
@@ -654,11 +703,14 @@ impl RenderApp {
         );
         if self.process_commands(event_loop, now) {
             self.handle_exiting();
-            event_loop.exit();
+            super::startup::exit_before_native_wait(event_loop);
             return;
         }
         #[cfg(target_os = "linux")]
         self.flush_pending_wayland_selections(event_loop, now.into_instant());
+        if self.take_primary_realization_request() {
+            self.create_pending_primary(event_loop);
+        }
         #[cfg(target_os = "macos")]
         {
             self.macos_menu_bar.service_test_control();
@@ -1198,7 +1250,12 @@ impl RenderApp {
             }
         }
 
-        if self.lifecycle_flags.poll_when_idle {
+        if should_arm_legacy_idle_poll(
+            self.lifecycle_flags.poll_when_idle,
+            self.frame_windows
+                .primary_window()
+                .is_some_and(|primary| primary.lifecycle.is_active()),
+        ) {
             self.frame_coordinator.submit_demand(
                 LOOP_WINDOW,
                 FrameDemand {
@@ -1208,6 +1265,8 @@ impl RenderApp {
                 },
                 now,
             );
+        } else {
+            self.frame_coordinator.remove_window(LOOP_WINDOW);
         }
     }
 
@@ -1610,6 +1669,10 @@ pub(super) fn publish_monitor_snapshot(
     } else {
         false
     }
+}
+
+fn should_arm_legacy_idle_poll(poll_when_idle: bool, primary_active: bool) -> bool {
+    poll_when_idle && primary_active
 }
 
 #[cfg(test)]

@@ -728,12 +728,10 @@ pub(super) fn parse_network_numeric_service_port(service: &str) -> Option<u16> {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum NetworkAddressSpec {
     Inet(SocketAddr),
-    #[cfg(unix)]
     Local(std::path::PathBuf),
 }
 
 pub(super) fn parse_network_address_spec(value: &Value) -> Result<NetworkAddressSpec, Flow> {
-    #[cfg(unix)]
     if matches!(value.kind(), ValueKind::String) {
         return Ok(NetworkAddressSpec::Local(
             crate::emacs_core::fileio::lisp_file_name_to_path_buf(
@@ -824,8 +822,13 @@ pub(super) fn unix_socket_endpoint_value(
     Some(Value::heap_string(LispString::from_unibyte(name)))
 }
 
-#[cfg(unix)]
 pub(super) fn socket2_unix_sockaddr_to_runtime_string(addr: Option<&SockAddr>) -> String {
+    #[cfg(windows)]
+    {
+        let _ = addr;
+        return String::new();
+    }
+    #[cfg(unix)]
     addr.and_then(|addr| {
         addr.as_pathname()
             .map(|path| path.as_os_str().to_string_lossy().into_owned())

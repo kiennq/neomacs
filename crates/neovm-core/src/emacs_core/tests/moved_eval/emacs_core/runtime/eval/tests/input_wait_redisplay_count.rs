@@ -416,6 +416,7 @@ fn gated_wait_socket(
         ProcessCodingSystems::gnu_make_process_initial(),
     );
     let (socket, peer) = std::os::unix::net::UnixStream::pair().expect("owned socket pair");
+    let socket = socket2::Socket::from(socket);
     socket
         .set_nonblocking(true)
         .expect("nonblocking process input");

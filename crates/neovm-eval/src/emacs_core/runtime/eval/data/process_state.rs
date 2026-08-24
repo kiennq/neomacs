@@ -18,7 +18,7 @@ use std::os::fd::{AsRawFd, OwnedFd};
 #[cfg(unix)]
 use std::os::unix::ffi::OsStrExt;
 #[cfg(unix)]
-use std::os::unix::net::{UnixDatagram, UnixListener, UnixStream};
+use std::os::unix::net::UnixDatagram;
 #[cfg(windows)]
 use std::os::windows::io::{AsRawHandle, OwnedHandle};
 use std::path::PathBuf;
@@ -36,7 +36,7 @@ use num_enum::IntoPrimitive;
 #[cfg(windows)]
 use polling::os::iocp::PollerIocpExt;
 use rustc_hash::FxHashMap;
-use socket2::Socket;
+use socket2::{Domain, Socket, Type};
 use strum::{EnumString, IntoStaticStr};
 
 use crate::emacs_core::eval::data::process_spawn::SpawnedChild;
@@ -1137,9 +1137,9 @@ unsafe impl PollableResource for NetworkSocket {
                 Self::SeqpacketStream(socket) | Self::SeqpacketListener(socket) => {
                     poller.add_with_mode(socket, event, mode)
                 }
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 Self::UnixStream(stream) => poller.add_with_mode(stream, event, mode),
-                #[cfg(unix)]
+                #[cfg(any(unix, windows))]
                 Self::UnixListener(listener) => poller.add_with_mode(listener, event, mode),
                 #[cfg(unix)]
                 Self::UnixDatagram(socket) => poller.add_with_mode(socket, event, mode),
@@ -1162,9 +1162,9 @@ unsafe impl PollableResource for NetworkSocket {
             Self::SeqpacketStream(socket) | Self::SeqpacketListener(socket) => {
                 poller.modify_with_mode(socket, event, mode)
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixStream(stream) => poller.modify_with_mode(stream, event, mode),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixListener(listener) => poller.modify_with_mode(listener, event, mode),
             #[cfg(unix)]
             Self::UnixDatagram(socket) => poller.modify_with_mode(socket, event, mode),
@@ -1186,11 +1186,11 @@ unsafe impl PollableResource for NetworkSocket {
             Self::SeqpacketStream(socket) | Self::SeqpacketListener(socket) => {
                 let _ = poller.delete(socket);
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixStream(stream) => {
                 let _ = poller.delete(stream);
             }
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixListener(listener) => {
                 let _ = poller.delete(listener);
             }
@@ -1389,6 +1389,8 @@ pub struct LiveProcessIo {
     /// must not unlink a different endpoint installed by an exit hook.
     #[cfg(unix)]
     unix_listener_path: Option<(PathBuf, u64, u64)>,
+    #[cfg(windows)]
+    windows_listener_path: Option<PathBuf>,
     pending_network_connect: Option<PendingNetworkConnect>,
     /// TLS-wrapped stream for encrypted network connections.
     tls_stream: Option<PollRegistration<TlsStream>>,
@@ -2211,7 +2213,7 @@ pub const NETWORK_PROCESS_CAPABILITIES: &[NetworkProcessCapability] = &[
     NetworkProcessCapability::Service,
     NetworkProcessCapability::Ipv6,
     NetworkProcessCapability::Ipv4,
-    #[cfg(unix)]
+    #[cfg(any(unix, windows))]
     NetworkProcessCapability::Local,
     #[cfg(unix)]
     NetworkProcessCapability::SocketType(NetworkSocketType::Seqpacket),
@@ -2222,6 +2224,20 @@ pub const NETWORK_PROCESS_CAPABILITIES: &[NetworkProcessCapability] = &[
 
 impl NetworkProcessCapability {
     pub fn is_supported(self) -> bool {
+        if matches!(self, Self::Local) {
+            #[cfg(unix)]
+            {
+                return true;
+            }
+            #[cfg(windows)]
+            {
+                return Socket::new(Domain::UNIX, Type::STREAM, None).is_ok();
+            }
+            #[cfg(not(any(unix, windows)))]
+            {
+                return false;
+            }
+        }
         NETWORK_PROCESS_CAPABILITIES.contains(&self)
     }
 
@@ -2278,7 +2294,6 @@ pub enum PendingNetworkConnect {
         socket_options: Vec<NetworkSocketOptionSpec>,
     },
     Dns(PendingDnsRequest),
-    #[cfg(unix)]
     Local,
 }
 
@@ -2345,10 +2360,10 @@ pub enum NetworkSocket {
     SeqpacketStream(Socket),
     #[cfg(unix)]
     SeqpacketListener(Socket),
-    #[cfg(unix)]
-    UnixStream(UnixStream),
-    #[cfg(unix)]
-    UnixListener(UnixListener),
+    #[cfg(any(unix, windows))]
+    UnixStream(Socket),
+    #[cfg(any(unix, windows))]
+    UnixListener(Socket),
     #[cfg(unix)]
     UnixDatagram(UnixDatagram),
 }
@@ -2364,9 +2379,9 @@ impl NetworkSocket {
             Self::SeqpacketStream(_) => "seqpacket-stream",
             #[cfg(unix)]
             Self::SeqpacketListener(_) => "seqpacket-listener",
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixStream(_) => "unix-stream",
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixListener(_) => "unix-listener",
             #[cfg(unix)]
             Self::UnixDatagram(_) => "unix-datagram",
@@ -3257,6 +3272,14 @@ impl Process {
     pub fn take_unix_listener_path(&mut self) -> Option<(PathBuf, u64, u64)> {
         self.live_io.take_unix_listener_path()
     }
+    #[cfg(windows)]
+    pub fn set_windows_listener_path(&mut self, path: Option<PathBuf>) {
+        self.live_io.set_windows_listener_path(path);
+    }
+    #[cfg(windows)]
+    pub fn take_windows_listener_path(&mut self) -> Option<PathBuf> {
+        self.live_io.take_windows_listener_path()
+    }
 
     pub fn pending_network_connect_mut(&mut self) -> Option<&mut PendingNetworkConnect> {
         self.live_io.pending_network_connect_mut()
@@ -3389,6 +3412,14 @@ impl LiveProcessIo {
     #[cfg(unix)]
     pub fn take_unix_listener_path(&mut self) -> Option<(PathBuf, u64, u64)> {
         self.unix_listener_path.take()
+    }
+    #[cfg(windows)]
+    pub fn set_windows_listener_path(&mut self, path: Option<PathBuf>) {
+        self.windows_listener_path = path;
+    }
+    #[cfg(windows)]
+    pub fn take_windows_listener_path(&mut self) -> Option<PathBuf> {
+        self.windows_listener_path.take()
     }
 
     pub fn pending_network_connect_mut(&mut self) -> Option<&mut PendingNetworkConnect> {
@@ -4964,7 +4995,6 @@ impl ProcessManager {
             Some(PendingNetworkConnect::Dns(_)) | None => {
                 return Err(PendingConnectObservationError::NotPendingTcp);
             }
-            #[cfg(unix)]
             Some(PendingNetworkConnect::Local) => {
                 return Err(PendingConnectObservationError::NotPendingTcp);
             }
@@ -4979,11 +5009,13 @@ impl ProcessManager {
             NetworkSocket::TcpListener(_) | NetworkSocket::UdpSocket(_) => {
                 return Err(PendingConnectObservationError::NotTcpStream);
             }
+            #[cfg(any(unix, windows))]
+            NetworkSocket::UnixStream(_) | NetworkSocket::UnixListener(_) => {
+                return Err(PendingConnectObservationError::NotTcpStream);
+            }
             #[cfg(unix)]
             NetworkSocket::SeqpacketStream(_)
             | NetworkSocket::SeqpacketListener(_)
-            | NetworkSocket::UnixStream(_)
-            | NetworkSocket::UnixListener(_)
             | NetworkSocket::UnixDatagram(_) => {
                 return Err(PendingConnectObservationError::NotTcpStream);
             }
@@ -6512,6 +6544,7 @@ pub fn make_network_process_subfeatures() -> Value {
     Value::list(
         NETWORK_PROCESS_CAPABILITIES
             .iter()
+            .filter(|capability| capability.is_supported())
             .map(|capability| capability.value())
             .collect(),
     )

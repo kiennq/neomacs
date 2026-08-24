@@ -1843,6 +1843,20 @@ pub(crate) fn make_lisp_face_vector() -> Value {
     Value::vector(values)
 }
 
+fn reset_gui_default_lisp_face_font_slots(vector: Value) {
+    for attr in [
+        LFaceAttr::Family,
+        LFaceAttr::Foundry,
+        LFaceAttr::Width,
+        LFaceAttr::Height,
+        LFaceAttr::Weight,
+        LFaceAttr::Slant,
+        LFaceAttr::Font,
+    ] {
+        set_lisp_face_vector_attr(vector, attr, Value::symbol("unspecified"));
+    }
+}
+
 fn reset_lisp_face_vector(vector: Value) {
     let unspecified = unspecified_face_symbol();
     let needs_replace = vector
@@ -3291,6 +3305,15 @@ fn ensure_frame_lisp_face_vector_by_symbol(
     Some(vector)
 }
 
+pub(crate) fn reset_gui_default_lisp_face_font_slots_in_frame(frame: &mut crate::window::Frame) {
+    if frame.effective_window_system().is_some()
+        && let Some(vector) =
+            lookup_frame_face_hash_entry(frame.face_hash_table(), Value::symbol("default"))
+    {
+        reset_gui_default_lisp_face_font_slots(vector);
+    }
+}
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum FontFaceRealizationTarget {
     NewFrameDefaults { reference_frame: FrameId },
@@ -4406,7 +4429,7 @@ pub fn builtin_internal_set_lisp_face_attribute(
                 });
                 if frame_ids.is_empty() {
                     // GNU's QCfont/QCfontset arms are guarded by
-                    // FRAME_WINDOW_P.  A live terminal accepts the call but
+                    // FRAME_WINDOW_P. A live terminal accepts the call but
                     // leaves its Lisp face vector untouched.
                     return Ok(());
                 }
@@ -4999,7 +5022,6 @@ pub fn builtin_internal_get_lisp_face_attribute(
     };
 
     if face_name == "default"
-        && get_face_override(&face_name, attr_name, false).is_none()
         && matches!(
             attr_name,
             LFaceAttr::Font
@@ -5011,6 +5033,9 @@ pub fn builtin_internal_get_lisp_face_attribute(
                 | LFaceAttr::Height
         )
         && let Some(frame_id) = frame_id
+        && lookup_frame_lisp_face_vector(eval, frame_id, "default")
+            .and_then(|vector| lisp_face_vector_attr(vector, attr_name))
+            .is_none_or(|value| face_id_eq(value, unspecified_id(), symbol_mode))
         && let Some(fallback) = live_frame_font_attribute_fallback(eval, frame_id, attr_name)
     {
         return Ok(fallback);

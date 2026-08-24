@@ -152,7 +152,7 @@ use neomacs_display_runtime::render_thread::run_render_loop_current_thread;
 use neomacs_display_runtime::render_thread::run_render_loop_current_thread_with_terminals;
 use neomacs_display_runtime::render_thread::{
     RenderEventLoop, RenderEventLoopProxy, RenderLoopError, SharedImageRenderState,
-    SharedMonitorInfo, StartupInterrupt,
+    SharedMonitorInfo, StartupInterrupt, build_render_event_loop,
 };
 use neomacs_display_runtime::shader_surface::{
     SurfaceChannelSource as RendererChannelSource, SurfaceContract,
@@ -187,6 +187,7 @@ use neomacs_webview::{
 
 use neovm_core::buffer::{BufferId, EmacsBytePos, LispCharPos1};
 use neovm_core::emacs_core::Value;
+use neovm_core::emacs_core::builtins::set_neomacs_monitor_info;
 use neovm_core::emacs_core::display::gui_window_system_symbol;
 use neovm_core::emacs_core::display_host::{
     AvailableFontFamilyName, FontCoverage, FontCoverageRequest, FontCoverageTarget,
@@ -285,8 +286,13 @@ fn log_target_for(
     mode: RuntimeMode,
     frontend: FrontendKind,
     console_logging_requested: bool,
+    daemon: bool,
 ) -> neovm_core::logging::LogTarget {
     use neovm_core::logging::LogTarget;
+
+    if daemon {
+        return LogTarget::File;
+    }
 
     match mode {
         RuntimeMode::Raw | RuntimeMode::BootstrapUse => LogTarget::Stdout,
@@ -628,6 +634,40 @@ fn render_startup_image_error(err: &neovm_core::emacs_core::error::EvalError) ->
     }
 }
 
+#[cfg(windows)]
+fn server_socket_env_value(existing: Option<&std::ffi::OsStr>, prepared: &Path) -> OsString {
+    existing
+        .filter(|value| !value.is_empty())
+        .map(std::ffi::OsStr::to_os_string)
+        .unwrap_or_else(|| prepared.as_os_str().to_os_string())
+}
+
+#[cfg(windows)]
+fn configure_server_socket_directory() -> Result<(), String> {
+    if !neovm_core::local_socket::stream_supported() {
+        unsafe {
+            std::env::remove_var("NEOMACS_SERVER_SOCKET_DIR");
+        }
+        return Ok(());
+    }
+
+    let existing = std::env::var_os("NEOMACS_SERVER_SOCKET_DIR").filter(|value| !value.is_empty());
+    match neovm_core::local_socket::prepare_socket_directory() {
+        Ok(prepared) => unsafe {
+            std::env::set_var(
+                "NEOMACS_SERVER_SOCKET_DIR",
+                server_socket_env_value(existing.as_deref(), &prepared),
+            );
+        },
+        Err(_error) => unsafe {
+            // An unusable override or no usable implicit directory must leave
+            // Lisp/server.el on its GNU-compatible TCP fallback.
+            std::env::remove_var("NEOMACS_SERVER_SOCKET_DIR");
+        },
+    }
+    Ok(())
+}
+
 fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<StartupOptions, String> {
     use args::{ArgMatch, argmatch, sort_args};
 
@@ -638,6 +678,22 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
     // is `*skipptr` — `argmatch` looks at `parsed[idx + 1]` so an idx of
     // 0 means "look at the first user token".
     let mut parsed: Vec<String> = args.into_iter().collect();
+    let mut unsorted = parsed.iter().skip(1);
+    let mut saw_daemon = false;
+    while let Some(arg) = unsorted.next() {
+        if arg == "--" {
+            break;
+        }
+        if daemon::parse_option(arg).is_some() {
+            if std::mem::replace(&mut saw_daemon, true) {
+                return Err("neomacs: more than one daemon option was specified".to_string());
+            }
+        } else if let Some(matched) = args::classify_standard_arg(arg) {
+            for _ in 0..matched.operands {
+                unsorted.next();
+            }
+        }
+    }
 
     // GNU emacs.c:1502 — sort_args runs before the main matching
     // pass so the parser walks argv in canonical priority order. This
@@ -657,6 +713,9 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
     let mut terminal_device = None;
     let mut noninteractive = false;
     let mut script_rewritten = false;
+    let mut batch_requested = false;
+    let mut script_requested = false;
+    let mut no_window_system = false;
     let mut daemon = None;
     let mut temacs_mode = None;
     let mut dump_file_override = None;
@@ -712,7 +771,6 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
             idx += 1;
             continue;
         }
-
         // -chdir / --chdir DIR (GNU emacs.c:1538-1561). Must run before
         // any later parsing or file resolution: GNU calls chdir() at
         // line 1549, so subsequent file-name args see the new cwd.
@@ -743,6 +801,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
         ) {
             ArgMatch::Bare => {
                 frontend = FrontendKind::Tty;
+                no_window_system = true;
                 continue;
             }
             ArgMatch::NoMatch => {}
@@ -751,6 +810,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
         match argmatch(&parsed, &mut idx, "-nw", Some("--no-windows"), 6, false) {
             ArgMatch::Bare => {
                 frontend = FrontendKind::Tty;
+                no_window_system = true;
                 continue;
             }
             ArgMatch::NoMatch => {}
@@ -762,6 +822,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
             ArgMatch::Bare => {
                 noninteractive = true;
                 frontend = FrontendKind::Tty;
+                batch_requested = true;
                 continue;
             }
             ArgMatch::NoMatch => {}
@@ -779,6 +840,7 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
             ArgMatch::Value(script_file) => {
                 noninteractive = true;
                 frontend = FrontendKind::Tty;
+                script_requested = true;
                 forwarded_args.push("-scriptload".to_string());
                 forwarded_args.push(script_file);
                 script_rewritten = true;
@@ -1020,6 +1082,16 @@ fn parse_startup_options(args: impl IntoIterator<Item = String>) -> Result<Start
             .any(|a| a == "-Q" || a == "--quick" || a == "-quick")
     {
         no_site_lisp = true;
+    }
+
+    if daemon.is_some() && batch_requested {
+        return Err("neomacs: daemon mode cannot be used with --batch".to_string());
+    }
+    if daemon.is_some() && script_requested {
+        return Err("neomacs: daemon mode cannot be used with --script".to_string());
+    }
+    if daemon.is_some() && no_window_system {
+        return Err("neomacs: daemon mode cannot be used with -nw/--no-window-system".to_string());
     }
 
     Ok(StartupOptions {
@@ -2503,7 +2575,7 @@ impl DisplayHost for PrimaryWindowDisplayHost {
             .lock()
             .map_err(|err| format!("failed to forget GUI frame geometry hints: {err}"))?
             .remove(&frame_id);
-        let frame = if self.primary_frame.id() == Some(frame_id) {
+        if self.primary_frame.id() == Some(frame_id) {
             if let Some(startup) = self.gui_startup.as_mut()
                 && startup.publisher.is_waiting()
             {
@@ -2520,12 +2592,11 @@ impl DisplayHost for PrimaryWindowDisplayHost {
                 return Ok(());
             }
             self.primary_frame = PrimaryFrame::Retired;
-            FrameRef::Primary
-        } else {
-            FrameRef::Frame(frame_id.0)
-        };
+        }
         self.send_render_command(
-            RenderCommand::Window(WindowCommand::DestroyWindow { frame }),
+            RenderCommand::Window(WindowCommand::DestroyWindow {
+                frame: FrameRef::Frame(frame_id.0),
+            }),
             "failed to destroy GUI frame window",
         )
     }
@@ -5052,10 +5123,8 @@ fn run_gui_main_thread(
     bootstrap_display: BootstrapDisplayConfig,
     font_observer: neomacs_display_runtime::font_defaults::FontDefaultsObserver,
 ) {
-    let daemon_args = startup
-        .daemon
-        .as_ref()
-        .map(|_| std::env::args_os().collect::<Vec<_>>());
+    let daemon_mode = startup.daemon.is_some();
+    let daemon_args = daemon_mode.then(|| std::env::args_os().collect::<Vec<_>>());
     let render_waker = GuiEventLoopWaker::new(event_loop.create_proxy());
     let image_decoder = neomacs_display_runtime::render_thread::ImageDecoder::new();
     let image_decode_client = image_decoder.client();
@@ -5119,6 +5188,7 @@ fn run_gui_main_thread(
                 Arc::clone(&gui_image_metadata),
                 Arc::clone(&shared_monitors),
                 shared_terminals,
+                daemon_mode,
             )
         }
         #[cfg(not(feature = "neo-term"))]
@@ -5130,6 +5200,7 @@ fn run_gui_main_thread(
                 "Neomacs".to_string(),
                 Arc::clone(&gui_image_metadata),
                 Arc::clone(&shared_monitors),
+                daemon_mode,
             )
         }
     };
@@ -5509,6 +5580,9 @@ fn run_gui_evaluator_worker(
     evaluator.set_native_menu_bar_refresh_handler(
         neovm_core::emacs_core::menu::native_menu_bar::build_deep_snapshot,
     );
+
+    prime_initial_monitor_snapshot(&shared_monitors);
+
     let secondary_ttys = secondary_tty::SecondaryTtyRegistry::default();
     let display_input_rx = emacs_comms.input_rx;
     let mut font_changes = font_observer.take_changes();
@@ -5717,9 +5791,6 @@ fn run_gui_evaluator_worker(
             neomacs_display_runtime::redisplay::AuxiliaryCoverageDelivery::Disconnected
         }
     });
-    // Lisp's frame-initialize will create the first GUI frame. Publishing the
-    // startup terminal as a GUI scene would expose the same premature frame.
-
     evaluator
         .buffer_manager_view_mut()
         .append_undo_list_boundary_to_current();
@@ -6095,11 +6166,10 @@ pub unsafe fn run(mode: RuntimeMode) {
     // any tracing output would smash the alt-screen redisplay engine).
     // `parse_startup_options` emits no tracing events, so delaying init
     // past it costs no diagnostics.
-    let startup = parse_startup_options(std::env::args()).unwrap_or_else(|message| {
+    let mut startup = parse_startup_options(std::env::args()).unwrap_or_else(|message| {
         eprintln!("{message}");
         std::process::exit(1);
     });
-
     // Export WPE DRM render-node overrides only for interactive GUI or daemon
     // sessions (never for --batch, -nw, or build-time temacs/bootstrap runs,
     // which must not leak WPE_DRM_* into Lisp `getenv` or subprocesses).
@@ -6135,6 +6205,11 @@ pub unsafe fn run(mode: RuntimeMode) {
         let _ = &startup.explicit_display;
         None
     };
+
+    #[cfg(windows)]
+    if mode == RuntimeMode::FinalRun {
+        let _ = configure_server_socket_directory();
+    }
 
     // Fork before tracing, display, evaluator, or worker threads exist. The
     // original invocation exits only when Lisp calls daemon-initialized.
@@ -6186,7 +6261,12 @@ pub unsafe fn run(mode: RuntimeMode) {
     // stdout).
     let console_logging_requested =
         std::env::var_os("RUST_LOG").is_some_and(|value| !value.is_empty());
-    let log_target = log_target_for(mode, startup.frontend, console_logging_requested);
+    let log_target = log_target_for(
+        mode,
+        startup.frontend,
+        console_logging_requested,
+        startup.daemon.is_some(),
+    );
     let _logging_guard = neovm_core::logging::init(log_target);
     neovm_core::emacs_core::keyboard::initialize_termination_signals(startup.noninteractive);
 
@@ -7699,46 +7779,51 @@ fn configure_gnu_startup_state(eval: &mut Context, frame_id: FrameId, startup: &
             Value::NIL
         },
     );
-    BuildDetails::from_omit_flag(startup.no_build_details).apply(eval);
-    let (terminal_frame, frame_initial_frame, default_minibuffer_frame) = match startup.frontend {
-        FrontendKind::Gui => {
-            let already_graphical = eval
-                .frame_manager()
-                .get(frame_id)
-                .is_some_and(|frame| frame.effective_window_system().is_some());
-            if !already_graphical {
-                eval.set_variable("window-system", Value::NIL);
-                eval.set_variable(
-                    "initial-window-system",
-                    Value::symbol(gui_window_system_symbol()),
-                );
-                eval.set_variable("frame-initial-frame-alist", Value::NIL);
-                (Value::make_frame(frame_id.0), Value::NIL, Value::NIL)
-            } else {
-                let terminal_frame_id = ensure_gnu_startup_terminal_frame(eval, frame_id);
-                let window_system = Value::symbol(gui_window_system_symbol());
-                eval.set_variable("window-system", window_system);
-                eval.set_variable("initial-window-system", window_system);
-                eval.set_variable(
-                    "frame-initial-frame-alist",
-                    opening_frame_initial_alist(eval, window_system),
-                );
-                (
-                    Value::make_frame(terminal_frame_id.0),
-                    Value::make_frame(frame_id.0),
-                    Value::make_frame(frame_id.0),
-                )
-            }
-        }
-        FrontendKind::Tty => {
+    eval.set_variable(
+        "build-details",
+        if startup.no_build_details {
+            Value::NIL
+        } else {
+            Value::T
+        },
+    );
+    let (terminal_frame, frame_initial_frame, default_minibuffer_frame) =
+        if startup.daemon.is_some() {
+            let terminal_frame_id = configure_daemon_startup_frame(eval, frame_id);
             eval.set_variable("window-system", Value::NIL);
             eval.set_variable("initial-window-system", Value::NIL);
-            if tty_init::should_enable_live_tty_io(startup) {
-                seed_live_tty_frame_parameters(eval, frame_id, startup);
+            (
+                Value::make_frame(terminal_frame_id.0),
+                Value::NIL,
+                Value::NIL,
+            )
+        } else {
+            match startup.frontend {
+                FrontendKind::Gui => {
+                    let terminal_frame_id = ensure_gnu_startup_terminal_frame(eval, frame_id);
+                    let window_system = Value::symbol(gui_window_system_symbol());
+                    eval.set_variable("window-system", window_system);
+                    eval.set_variable("initial-window-system", window_system);
+                    eval.set_variable(
+                        "frame-initial-frame-alist",
+                        opening_frame_initial_alist(eval, window_system),
+                    );
+                    (
+                        Value::make_frame(terminal_frame_id.0),
+                        Value::make_frame(frame_id.0),
+                        Value::make_frame(frame_id.0),
+                    )
+                }
+                FrontendKind::Tty => {
+                    eval.set_variable("window-system", Value::NIL);
+                    eval.set_variable("initial-window-system", Value::NIL);
+                    if tty_init::should_enable_live_tty_io(startup) {
+                        seed_live_tty_frame_parameters(eval, frame_id, startup);
+                    }
+                    (Value::make_frame(frame_id.0), Value::NIL, Value::NIL)
+                }
             }
-            (Value::make_frame(frame_id.0), Value::NIL, Value::NIL)
-        }
-    };
+        };
     eval.set_variable("invocation-name", Value::string(invocation_name));
     eval.set_variable(
         "invocation-directory",
@@ -7813,6 +7898,15 @@ fn configure_gnu_startup_state(eval: &mut Context, frame_id: FrameId, startup: &
     // with_mirrored_evaluator.  Users who want it can set this to nil in
     // their init file.
     eval.set_variable("inhibit-startup-screen", Value::T);
+}
+
+fn configure_daemon_startup_frame(eval: &mut Context, frame_id: FrameId) -> FrameId {
+    if let Some(frame) = eval.frame_manager_mut().get_mut(frame_id) {
+        frame.visibility = FrameVisibility::Visible;
+        frame.set_window_system(None);
+        frame.set_display_identity(FrameDisplayIdentity::default());
+    }
+    frame_id
 }
 
 fn seed_live_tty_frame_parameters(eval: &mut Context, frame_id: FrameId, startup: &StartupOptions) {

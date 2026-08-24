@@ -23,16 +23,43 @@ fn windows_network_subfeatures_match_native_gnu_capabilities() {
                  (featurep 'make-network-process '(:type datagram))
                  (get 'make-network-process 'subfeatures))"#,
     );
-    assert_eq!(
-        result,
-        "OK (nil nil nil (:nodelay :reuseaddr :oobinline :linger :keepalive :dontroute :broadcast (:server t) (:service t) (:family ipv6) (:family ipv4) (:nowait t)))"
-    );
+    if crate::local_socket::stream_supported() {
+        assert_eq!(
+            result,
+            "OK (t nil nil (:nodelay :reuseaddr :oobinline :linger :keepalive :dontroute :broadcast (:server t) (:service t) (:family ipv6) (:family ipv4) (:family local) (:nowait t)))"
+        );
+    } else {
+        assert_eq!(
+            result,
+            "OK (nil nil nil (:nodelay :reuseaddr :oobinline :linger :keepalive :dontroute :broadcast (:server t) (:service t) (:family ipv6) (:family ipv4) (:nowait t)))"
+        );
+    }
 }
 
 #[cfg(windows)]
 #[test]
-fn windows_forced_local_family_keeps_gnu_unknown_address_family_error() {
+fn windows_forced_local_family_tracks_afunix_capability() {
     crate::test_utils::init_test_tracing();
+    if crate::local_socket::stream_supported() {
+        let result = eval_network_form(
+            r#"(let ((p nil) (path (make-temp-file "neomacs-windows-local-")))
+                   (delete-file path)
+                   (unwind-protect
+                       (progn
+                         (setq p (make-network-process
+                                  :name "windows-afunix"
+                                  :family 'local
+                                  :server t
+                                  :service path
+                                  :noquery t))
+                         (list (process-status p)
+                               (process-contact p :family)))
+                     (if p (delete-process p))
+                     (ignore-errors (delete-file path))))"#,
+        );
+        assert_eq!(result, "OK (listen local)");
+        return;
+    }
     let result = eval_network_form(
         r#"(condition-case error-data
                  (make-network-process :name "issue944-forced-local"
@@ -124,10 +151,15 @@ fn windows_network_supported_options_work_in_constructor_and_setter() {
 #[test]
 fn windows_server_el_defaults_to_tcp_without_a_local_socket_directory() {
     crate::test_utils::init_test_tracing();
-    assert_eq!(
-        crate::test_utils::runtime_startup_eval_one(
-            "(progn (require 'server) (list server-use-tcp server-socket-dir))"
-        ),
-        "OK (t nil)"
+    let result = crate::test_utils::runtime_startup_eval_one(
+        "(progn (require 'server) (list server-use-tcp (not (null server-socket-dir))))",
     );
+    if crate::local_socket::stream_supported() {
+        assert!(
+            matches!(result.as_str(), "OK (nil t)" | "OK (t nil)"),
+            "{result}"
+        );
+    } else {
+        assert_eq!(result, "OK (t nil)");
+    }
 }

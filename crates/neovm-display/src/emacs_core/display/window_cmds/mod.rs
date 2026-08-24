@@ -9675,6 +9675,7 @@ fn x_create_frame_impl_prepared(
         frame.set_window_system(Some(Value::symbol(
             crate::emacs_core::display::gui_window_system_symbol(),
         )));
+        super::xfaces::reset_gui_default_lisp_face_font_slots_in_frame(frame);
         frame.set_display_identity(inherited_display_identity);
         // NO `display-type' and NO `background-mode' here either.  GNU's
         // `x-create-frame' (src/xfns.c:4916) does not set them; its Lisp

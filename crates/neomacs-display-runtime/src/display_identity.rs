@@ -299,7 +299,15 @@ pub unsafe fn apply_explicit_display_before_threads(
 /// can consume it. This check only borrows the descriptor; refusal leaves it
 /// and its environment entry available to the daemon and its children.
 pub fn should_open_daemon_gui_host() -> bool {
-    #[cfg(not(target_os = "linux"))]
+    #[cfg(target_os = "windows")]
+    {
+        true
+    }
+    #[cfg(target_os = "macos")]
+    {
+        true
+    }
+    #[cfg(not(any(target_os = "linux", target_os = "windows", target_os = "macos")))]
     {
         ["WAYLAND_DISPLAY", "DISPLAY"]
             .iter()

@@ -32,7 +32,11 @@ pub(crate) enum NetFamily {
 pub(crate) fn af_local() -> i32 {
     libc::AF_UNIX
 }
-#[cfg(not(unix))]
+#[cfg(windows)]
+pub(crate) fn af_local() -> i32 {
+    windows_sys::Win32::Networking::WinSock::AF_UNIX as i32
+}
+#[cfg(not(any(unix, windows)))]
 pub(crate) fn af_local() -> i32 {
     0
 }
@@ -86,11 +90,12 @@ pub(crate) fn classify_family(raw: i32) -> NetFamily {
 
 #[cfg(windows)]
 pub(crate) fn classify_family(raw: i32) -> NetFamily {
-    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNSPEC};
+    use windows_sys::Win32::Networking::WinSock::{AF_INET, AF_INET6, AF_UNIX, AF_UNSPEC};
     match raw {
         r if r == AF_UNSPEC as i32 => NetFamily::Unspecified,
         r if r == AF_INET as i32 => NetFamily::Ipv4,
         r if r == AF_INET6 as i32 => NetFamily::Ipv6,
+        r if r == AF_UNIX as i32 => NetFamily::Local,
         r => NetFamily::Other(r),
     }
 }
@@ -292,8 +297,37 @@ pub(crate) fn connect_is_pending(err: &std::io::Error) -> bool {
                     || code == libc::EALREADY
         )
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
+    {
+        use windows_sys::Win32::Networking::WinSock::{
+            WSAEALREADY, WSAEINPROGRESS, WSAEWOULDBLOCK,
+        };
+        matches!(
+            err.raw_os_error(),
+            Some(WSAEWOULDBLOCK | WSAEINPROGRESS | WSAEALREADY)
+        )
+    }
+    #[cfg(not(any(unix, windows)))]
     {
         false
+    }
+}
+
+#[cfg(all(test, windows))]
+mod tests {
+    use super::connect_is_pending;
+    use windows_sys::Win32::Networking::WinSock::{
+        WSAEALREADY, WSAECONNREFUSED, WSAEINPROGRESS, WSAEWOULDBLOCK,
+    };
+
+    #[test]
+    fn windows_nonblocking_connect_distinguishes_pending_and_refused() {
+        use std::io::Error;
+        for code in [WSAEWOULDBLOCK, WSAEINPROGRESS, WSAEALREADY] {
+            assert!(connect_is_pending(&Error::from_raw_os_error(code)));
+        }
+        assert!(!connect_is_pending(&Error::from_raw_os_error(
+            WSAECONNREFUSED
+        )));
     }
 }

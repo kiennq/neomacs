@@ -352,6 +352,9 @@ mod native_video_validation;
 #[path = "compositor_chosen_size_oracle.rs"]
 mod compositor_chosen_size_oracle;
 
+#[path = "daemon_lifecycle.rs"]
+mod daemon_lifecycle;
+
 #[path = "neomacsclient_frames.rs"]
 mod neomacsclient_frames;
 

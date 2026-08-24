@@ -1,7 +1,7 @@
 use super::{
     ExplicitDisplayRequest, LinuxDisplayBackend, LinuxDisplayEnv, LinuxEventLoopPlan,
     ResolvedLinuxBackend, classify_explicit_display, is_x11_display_name, plan_linux_event_loop,
-    resolve_linux_event_loop_backend,
+    resolve_linux_event_loop_backend, should_open_daemon_gui_host,
 };
 
 #[test]
@@ -285,4 +285,10 @@ fn mark_wayland_socket_cloexec_sets_flag_on_open_unix_socket() {
         "FD_CLOEXEC must be set after dropping WAYLAND_SOCKET"
     );
     assert!(!super::mark_wayland_socket_cloexec("not-a-fd"));
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_daemon_gui_host_does_not_require_x11_environment() {
+    assert!(should_open_daemon_gui_host());
 }

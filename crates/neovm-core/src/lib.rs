@@ -9,6 +9,7 @@ pub use neovm_text::encoding;
 #[cfg(any(test, feature = "fuzzing"))]
 #[doc(hidden)]
 pub mod fuzz_support;
+pub use neovm_system::local_socket;
 pub use neovm_value::display_vocab;
 pub use neovm_value::gc_trace;
 #[cfg(not(test))]

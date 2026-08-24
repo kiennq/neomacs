@@ -259,13 +259,24 @@ impl RenderApp {
         match event {
             WindowEvent::CloseRequested => {
                 tracing::info!("Window close requested");
+                let is_primary = self.frame_windows.is_primary_winit(window_id);
                 let emacs_fid = self.emacs_frame_for_window_event(window_id);
                 // Like GNU's DELETE_WINDOW_EVENT, this asks Lisp to decide.
                 // Saving, confirmation dialogs, and delete-frame hooks still
                 // need this window and the live render command receiver.
-                self.comms.send_input(InputEvent::WindowClose {
-                    emacs_frame_id: emacs_fid,
-                });
+                if is_primary && self.lifecycle_flags.daemon_mode {
+                    self.handle_daemon_primary_destroyed(emacs_fid);
+                } else {
+                    self.comms.send_input(InputEvent::WindowClose {
+                        emacs_frame_id: emacs_fid,
+                    });
+                }
+                if is_primary && !self.lifecycle_flags.daemon_mode {
+                    // Normal close stays owned by Lisp. It may delete or retain
+                    // the frame; native exit is decided only by a terminal shutdown.
+                } else if !is_primary {
+                    self.frame_windows.request_destroy(emacs_fid);
+                }
             }
 
             WindowEvent::Destroyed => {
@@ -278,11 +289,15 @@ impl RenderApp {
                     is_primary
                 );
                 if is_primary {
-                    self.lifecycle_flags.request_shutdown(
-                        super::state::RenderShutdownReason::NativeWindowDestroyed,
-                    );
-                    self.handle_exiting();
-                    event_loop.exit();
+                    if self.lifecycle_flags.daemon_mode {
+                        self.handle_daemon_primary_destroyed(emacs_fid);
+                    } else {
+                        self.lifecycle_flags.request_shutdown(
+                            super::state::RenderShutdownReason::NativeWindowDestroyed,
+                        );
+                        self.handle_exiting();
+                        event_loop.exit();
+                    }
                 } else {
                     self.frame_windows.request_destroy(emacs_fid);
                 }

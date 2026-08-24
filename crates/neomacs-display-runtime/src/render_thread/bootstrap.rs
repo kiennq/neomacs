@@ -4,7 +4,9 @@ use super::startup::{
 };
 use super::{RenderApp, SharedImageRenderState, SharedMonitorInfo, surface_readback};
 use crate::render_thread::frame_windows::{FrameLifecycle, GuiFrameNativeWindowState};
-use crate::render_thread::state::RenderGpuContext;
+#[cfg(test)]
+use crate::render_thread::state::PrimaryGpuInitialization;
+use crate::render_thread::state::{DeviceRecoveryTarget, RenderGpuContext, device_recovery_target};
 use crate::thread_comm::{FrameRef, InputEvent, RenderCommand, RenderComms, WindowCommand};
 use neomacs_renderer_wgpu::WgpuRenderer;
 use std::sync::Arc;
@@ -18,6 +20,14 @@ use winit::window::Window;
 use x11_dl::xlib;
 
 impl RenderApp {
+    #[cfg(test)]
+    pub(super) fn record_primary_gpu_initialization(&mut self, kind: PrimaryGpuInitialization) {
+        if kind != PrimaryGpuInitialization::Reuse {
+            self.full_gpu_initializations += 1;
+        }
+        self.primary_surface_creations += 1;
+    }
+
     /// Record the installed adapter when it fails with no surface submission yet.
     /// A later loss keeps the same adapter so a shader-surface TDR can rebuild it.
     pub(super) fn note_pre_present_adapter_failure(&mut self) {
@@ -395,6 +405,9 @@ impl RenderApp {
 
         #[cfg(feature = "video")]
         tracing::info!("Video cache initialized");
+
+        #[cfg(test)]
+        self.record_primary_gpu_initialization(PrimaryGpuInitialization::Initialize);
     }
 
     /// Rebuild the entire GPU stack after the wgpu device was lost (a user
@@ -412,6 +425,35 @@ impl RenderApp {
         tracing::error!(
             "wgpu device lost — rebuilding GPU state and asking the evaluator to re-resolve media"
         );
+
+        let primary_active = self
+            .frame_windows
+            .primary_window()
+            .is_some_and(|window| window.window().is_some());
+        match device_recovery_target(
+            primary_active,
+            self.frame_windows.has_active_secondary_native_window(),
+        ) {
+            DeviceRecoveryTarget::Primary => {}
+            DeviceRecoveryTarget::SurvivingSecondary => {
+                if self
+                    .frame_windows
+                    .promote_active_secondary_to_primary()
+                    .is_none()
+                {
+                    self.lifecycle_flags.device_recovery_deferred = true;
+                    tracing::warn!(
+                        "device-loss recovery deferred: surviving secondary could not become primary"
+                    );
+                    return;
+                }
+            }
+            DeviceRecoveryTarget::Deferred => {
+                self.lifecycle_flags.device_recovery_deferred = true;
+                tracing::warn!("device-loss recovery deferred until a primary window is realized");
+                return;
+            }
+        }
 
         // Renderer first: pipelines and every media cache (image, video,
         // webkit, shader surfaces, frame post shader) hold old-device
@@ -498,6 +540,7 @@ impl RenderApp {
             self.device_lost.mark_lost_now();
             return;
         }
+        self.lifecycle_flags.device_recovery_deferred = false;
 
         // Secondary top-level windows: their surfaces belong to the dropped
         // instance and can never be configured against the new device;
@@ -748,6 +791,7 @@ pub(crate) fn run_render_loop_with_event_loop(
         image_metadata,
         shared_monitors,
         poll_when_idle,
+        false,
         #[cfg(feature = "neo-term")]
         shared_terminals,
     )
@@ -797,6 +841,7 @@ fn run_render_loop_with_startup(
     image_metadata: SharedImageRenderState,
     shared_monitors: SharedMonitorInfo,
     poll_when_idle: bool,
+    daemon_mode: bool,
     #[cfg(feature = "neo-term")] shared_terminals: crate::terminal::SharedTerminals,
 ) -> Result<super::RenderLoopExit, RenderLoopError> {
     tracing::info!("Render thread starting");
@@ -845,6 +890,7 @@ fn run_render_loop_with_startup(
                 shared_terminals,
             );
             let mut app = app;
+            app.lifecycle_flags.daemon_mode = daemon_mode;
             app.font_raster_options = font_raster_options;
             app.frame_windows
                 .set_font_raster_options(font_raster_options);
@@ -891,6 +937,7 @@ pub fn run_render_loop_current_thread(
     title: String,
     image_metadata: SharedImageRenderState,
     shared_monitors: SharedMonitorInfo,
+    daemon_mode: bool,
 ) -> Result<super::RenderLoopExit, RenderLoopError> {
     #[cfg(feature = "neo-term")]
     let shared_terminals = crate::terminal::new_shared_terminals();
@@ -903,6 +950,7 @@ pub fn run_render_loop_current_thread(
         image_metadata,
         shared_monitors,
         shared_terminals,
+        daemon_mode,
     );
     #[cfg(not(feature = "neo-term"))]
     run_render_loop_with_startup(
@@ -913,6 +961,7 @@ pub fn run_render_loop_current_thread(
         image_metadata,
         shared_monitors,
         false,
+        daemon_mode,
         #[cfg(feature = "neo-term")]
         shared_terminals,
     )
@@ -930,6 +979,7 @@ pub fn run_render_loop_current_thread_with_terminals(
     image_metadata: SharedImageRenderState,
     shared_monitors: SharedMonitorInfo,
     shared_terminals: crate::terminal::SharedTerminals,
+    daemon_mode: bool,
 ) -> Result<super::RenderLoopExit, RenderLoopError> {
     run_render_loop_with_startup(
         event_loop.0,
@@ -939,6 +989,7 @@ pub fn run_render_loop_current_thread_with_terminals(
         image_metadata,
         shared_monitors,
         false,
+        daemon_mode,
         shared_terminals,
     )
 }

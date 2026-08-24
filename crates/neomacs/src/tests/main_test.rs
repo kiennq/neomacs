@@ -2633,11 +2633,11 @@ fn runtime_mode_binary_names_match_gnu_shaped_roles() {
 #[cfg(windows)]
 fn windows_gui_logging_is_opt_in_with_rust_log() {
     assert_eq!(
-        log_target_for(RuntimeMode::FinalRun, FrontendKind::Gui, false),
+        log_target_for(RuntimeMode::FinalRun, FrontendKind::Gui, false, false),
         neovm_core::logging::LogTarget::File
     );
     assert_eq!(
-        log_target_for(RuntimeMode::FinalRun, FrontendKind::Gui, true),
+        log_target_for(RuntimeMode::FinalRun, FrontendKind::Gui, true, false),
         neovm_core::logging::LogTarget::Stdout
     );
 }

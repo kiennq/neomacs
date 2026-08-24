@@ -4,6 +4,7 @@
 //! paths as re-exports.
 
 pub mod emacs_core;
+pub mod local_socket;
 
 #[cfg(feature = "test-support")]
 pub mod test_support;

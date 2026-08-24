@@ -20,6 +20,7 @@
 //! GNU-compatible `:trustfiles` supplied by Lisp.
 
 use crate::emacs_core::callproc::{ChildStdio, SpawnedChild};
+use crate::local_socket;
 use neovm_value::error::LispCondition;
 use neovm_value::error::{expect_args, expect_min_args};
 use socket2::{Domain, Protocol, SockAddr, SockRef, Socket, Type};
@@ -247,8 +248,10 @@ impl NetworkSocketIo for NetworkSocket {
     fn is_listener(&self) -> bool {
         match self {
             Self::TcpListener(_) => true,
+            #[cfg(any(unix, windows))]
+            Self::UnixListener(_) => true,
             #[cfg(unix)]
-            Self::SeqpacketListener(_) | Self::UnixListener(_) => true,
+            Self::SeqpacketListener(_) => true,
             _ => false,
         }
     }
@@ -262,9 +265,9 @@ impl NetworkSocketIo for NetworkSocket {
             Self::SeqpacketStream(socket) => Some((&*socket).read(buf)),
             #[cfg(unix)]
             Self::SeqpacketListener(_) => None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixStream(stream) => Some((&*stream).read(buf)),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixListener(_) => None,
             #[cfg(unix)]
             Self::UnixDatagram(_) => None,
@@ -291,9 +294,9 @@ impl NetworkSocketIo for NetworkSocket {
             Self::SeqpacketStream(socket) => Some((&*socket).write(bytes)),
             #[cfg(unix)]
             Self::SeqpacketListener(_) => None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixStream(stream) => Some((&*stream).write(bytes)),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixListener(_) => None,
             #[cfg(unix)]
             Self::UnixDatagram(socket) => Some(match datagram_unix_path {
@@ -315,9 +318,9 @@ impl NetworkSocketIo for NetworkSocket {
             Self::SeqpacketStream(socket) => Some(socket.shutdown(Shutdown::Write)),
             #[cfg(unix)]
             Self::SeqpacketListener(_) => None,
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixStream(stream) => Some(stream.shutdown(Shutdown::Write)),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixListener(_) => None,
             #[cfg(unix)]
             Self::UnixDatagram(_) => None,
@@ -327,7 +330,7 @@ impl NetworkSocketIo for NetworkSocket {
     fn take_pending_connect_error(&self) -> Option<std::io::Result<Option<std::io::Error>>> {
         match self {
             Self::TcpStream(stream) => Some(stream.take_error()),
-            #[cfg(unix)]
+            #[cfg(any(unix, windows))]
             Self::UnixStream(stream) => Some(stream.take_error()),
             _ => None,
         }

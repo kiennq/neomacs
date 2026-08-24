@@ -1246,6 +1246,8 @@ pub(super) fn connect_network_process_at_explicit_address(
                             }
                             #[cfg(unix)]
                             NetworkAddressSpec::Local(_) => (None, zero_datagram),
+                            #[cfg(not(unix))]
+                            NetworkAddressSpec::Local(_) => (None, zero_datagram),
                         }
                     } else {
                         (None, zero_datagram)
@@ -1583,6 +1585,30 @@ pub(super) fn connect_network_process_at_explicit_address(
             // "open\n" / "failed with code N\n".
             Ok(Value::make_process(id))
         }
+        #[cfg(windows)]
+        NetworkAddressSpec::Local(path) => connect_local_socket_process(
+            eval,
+            NetworkProcessFamily::Local,
+            Value::NIL,
+            Value::heap_string(crate::emacs_core::fileio::path_to_lisp_file_name(&path)),
+            name,
+            contact,
+            filter_val,
+            sentinel_val,
+            log_val,
+            resolved_coding,
+            buffer,
+            plist_val,
+            nowait,
+            server,
+            noquery,
+            stop,
+            server_backlog,
+            socket_type,
+            socket_options,
+            tls_parameters,
+            remote_address_value,
+        ),
         #[cfg(unix)]
         NetworkAddressSpec::Local(path) => {
             if socket_type == NetworkSocketType::Datagram {
@@ -2241,16 +2267,10 @@ fn unix_sun_path_capacity() -> usize {
     std::mem::size_of::<libc::sockaddr_un>() - std::mem::offset_of!(libc::sockaddr_un, sun_path)
 }
 
-/// `make-network-process` for `:family 'local` (unix-domain sockets):
-/// server bind/listen or client connect on a filesystem socket path,
-/// stream or datagram. Diverges on every path (non-unix builds signal),
-/// so the inet resolution below never runs for local family. Extracted
-/// verbatim from builtin_make_network_process.
 #[allow(clippy::too_many_arguments)]
-#[allow(unused_variables)] // family/host_value feed cfg(unix)-gated arms
 pub(super) fn connect_local_socket_process(
     eval: &mut neovm_eval::emacs_core::eval::Context,
-    family: NetworkProcessFamily,
+    _family: NetworkProcessFamily,
     host_value: Value,
     service: Value,
     name: LispString,
@@ -2271,30 +2291,33 @@ pub(super) fn connect_local_socket_process(
     tls_parameters: Option<super::super::tls::GnutlsBootParameters>,
     remote_address_value: Value,
 ) -> EvalResult {
-    #[cfg(not(unix))]
-    {
+    if !local_socket::stream_supported() {
         return Err(signal(
             "error",
             vec![Value::string("Unknown address family")],
         ));
     }
+    #[cfg(not(unix))]
+    if socket_type != NetworkSocketType::Stream {
+        return Err(signal(
+            "error",
+            vec![Value::string("Unsupported connection type")],
+        ));
+    }
+
+    let service_string = neovm_eval::emacs_core::builtins::expect_lisp_string(&service)?;
+    let service_path = crate::emacs_core::fileio::lisp_file_name_to_path_buf(service_string);
+    if !host_value.is_nil() {
+        contact = process_contact_plist_put(contact, ProcessKeyword::Host.value(), Value::NIL)?;
+    }
 
     #[cfg(unix)]
     {
-        let service_string = neovm_eval::emacs_core::builtins::expect_lisp_string(&service)?;
-        // GNU src/process.c:4115-4116 (Emacs 31.1, a360712c): family local
-        // rejects a service whose byte length is >= sizeof(sun_path) before
-        // any socket call. Equality with the array size is an error. SBYTES,
-        // not the character length. Covers bind and connect.
         if unix_sun_path_capacity() <= service_string.byte_len() {
             return Err(signal(
                 "error",
                 vec![Value::string("Service name too long")],
             ));
-        }
-        let service_path = crate::emacs_core::fileio::lisp_file_name_to_path_buf(service_string);
-        if !host_value.is_nil() {
-            contact = process_contact_plist_put(contact, ProcessKeyword::Host.value(), Value::NIL)?;
         }
 
         if socket_type == NetworkSocketType::Datagram {
@@ -2423,7 +2446,6 @@ pub(super) fn connect_local_socket_process(
                 }
                 apply_connection_process_flags(proc, noquery, stop);
             }
-
             eval.processes().register_socket_fd(id).ok();
             return Ok(Value::make_process(id));
         }
@@ -2537,167 +2559,111 @@ pub(super) fn connect_local_socket_process(
                 }
                 apply_connection_process_flags(proc, noquery, stop);
             }
-
-            eval.processes().register_socket_fd(id).ok();
-
-            return Ok(Value::make_process(id));
-        }
-
-        if server {
-            let listener = bind_unix_listener_socket(
-                &service_path,
-                server_backlog.unwrap_or(5),
-                &socket_options,
-            )?;
-            contact = process_contact_plist_put(
-                contact,
-                ProcessKeyword::Local.value(),
-                Value::heap_string(crate::emacs_core::fileio::path_to_lisp_file_name(
-                    &service_path,
-                )),
-            )?;
-
-            let id = create_network_process_record(eval, name, buffer, resolved_coding)?;
-            let (processes, threads, mut buffers) = eval.processes_threads_and_buffer_view_mut();
-            processes.sync_process_mark(&mut buffers, id)?;
-            if let Some(proc) = processes.get_mut(id) {
-                proc.childp = contact;
-                proc.thread = current_thread_handle(threads);
-                proc.plist = plist_val;
-                proc.live_io_mut()
-                    .set_network_socket(Some(NetworkSocket::UnixListener(listener)));
-                {
-                    use std::os::unix::fs::MetadataExt;
-                    let metadata = std::fs::symlink_metadata(&service_path).map_err(|error| {
-                        network_socket_io_error("Cannot identify server socket", error)
-                    })?;
-                    proc.set_unix_listener_path(Some((
-                        service_path.clone(),
-                        metadata.dev(),
-                        metadata.ino(),
-                    )));
-                }
-                if !filter_val.is_nil() {
-                    proc.filter = filter_val;
-                    proc.childp = process_contact_plist_put(
-                        proc.childp,
-                        ProcessKeyword::Filter.value(),
-                        proc.filter,
-                    )?;
-                }
-                if !sentinel_val.is_nil() {
-                    proc.sentinel = sentinel_val;
-                    proc.childp = process_contact_plist_put(
-                        proc.childp,
-                        ProcessKeyword::Sentinel.value(),
-                        proc.sentinel,
-                    )?;
-                }
-                if !log_val.is_nil() {
-                    proc.log = log_val;
-                    proc.childp = process_contact_plist_put(
-                        proc.childp,
-                        ProcessKeyword::Log.value(),
-                        proc.log,
-                    )?;
-                }
-                if !buffer.is_nil() {
-                    proc.childp = process_contact_plist_put(
-                        proc.childp,
-                        ProcessKeyword::Buffer.value(),
-                        buffer,
-                    )?;
-                }
-                apply_connection_process_flags(proc, noquery, stop);
-            }
-            if let Some(parameters) = tls_parameters.clone() {
-                upgrade_process_to_tls::<RustlsBackend>(
-                    eval,
-                    id,
-                    &parameters.client,
-                    "make-network-process",
-                    signal_gnutls_boot_error,
-                )?;
-            }
             eval.processes().register_socket_fd(id).ok();
             return Ok(Value::make_process(id));
         }
+    }
 
+    if server {
+        let listener =
+            bind_unix_listener_socket(&service_path, server_backlog.unwrap_or(5), &socket_options)?;
         contact = process_contact_plist_put(
             contact,
-            ProcessKeyword::Remote.value(),
+            ProcessKeyword::Local.value(),
             Value::heap_string(crate::emacs_core::fileio::path_to_lisp_file_name(
                 &service_path,
             )),
         )?;
 
-        if nowait {
-            let start = start_nonblocking_unix_stream_socket(&service_path, &socket_options)?;
-            if let Ok(stream) = &start {
-                contact = client_local_contact(contact, stream.as_raw_fd())?;
-            }
-            let id = create_network_process_record(eval, name, buffer, resolved_coding)?;
-            let (processes, threads, mut buffers) = eval.processes_threads_and_buffer_view_mut();
-            processes.sync_process_mark(&mut buffers, id)?;
-            if let Some(proc) = processes.get_mut(id) {
-                proc.status = process_status_connect_value();
-                proc.childp = contact;
-                proc.plist = plist_val;
-                proc.thread = current_thread_handle(threads);
-                if !filter_val.is_nil() {
-                    proc.filter = filter_val;
-                    proc.childp = process_contact_plist_put(
-                        proc.childp,
-                        ProcessKeyword::Filter.value(),
-                        proc.filter,
-                    )?;
-                }
-                if !sentinel_val.is_nil() {
-                    proc.sentinel = sentinel_val;
-                    proc.childp = process_contact_plist_put(
-                        proc.childp,
-                        ProcessKeyword::Sentinel.value(),
-                        proc.sentinel,
-                    )?;
-                }
-                if !buffer.is_nil() {
-                    proc.childp = process_contact_plist_put(
-                        proc.childp,
-                        ProcessKeyword::Buffer.value(),
-                        buffer,
-                    )?;
-                }
-                match start {
-                    Ok(stream) => {
-                        proc.live_io_mut()
-                            .set_network_socket(Some(NetworkSocket::UnixStream(stream)));
-                        proc.set_pending_network_connect(Some(PendingNetworkConnect::Local));
-                    }
-                    Err(err) => {
-                        proc.status = process_status_failed_value(io_error_status_code(&err));
-                    }
-                }
-                apply_connection_process_flags(proc, noquery, stop);
-            }
-            if eval
-                .processes()
-                .get(id)
-                .is_some_and(|proc| proc.live_io().pending_network_connect().is_some())
-            {
-                eval.processes().register_socket_writable_fd(id).ok();
-            }
-            return Ok(Value::make_process(id));
-        }
-
-        let stream = connect_unix_stream_socket(eval, &service_path, &socket_options)?;
-        contact = client_local_contact(contact, stream.as_raw_fd())?;
         let id = create_network_process_record(eval, name, buffer, resolved_coding)?;
         let (processes, threads, mut buffers) = eval.processes_threads_and_buffer_view_mut();
         processes.sync_process_mark(&mut buffers, id)?;
         if let Some(proc) = processes.get_mut(id) {
+            proc.childp = contact;
+            proc.thread = current_thread_handle(threads);
+            proc.plist = plist_val;
             proc.live_io_mut()
-                .set_network_socket(Some(NetworkSocket::UnixStream(stream)));
-            proc.status = process_status_run_value();
+                .set_network_socket(Some(NetworkSocket::UnixListener(listener)));
+            #[cfg(unix)]
+            {
+                use std::os::unix::fs::MetadataExt;
+                let metadata = std::fs::symlink_metadata(&service_path).map_err(|error| {
+                    network_socket_io_error("Cannot identify server socket", error)
+                })?;
+                proc.set_unix_listener_path(Some((
+                    service_path.clone(),
+                    metadata.dev(),
+                    metadata.ino(),
+                )));
+            }
+            #[cfg(windows)]
+            proc.set_windows_listener_path(Some(service_path.clone()));
+            if !filter_val.is_nil() {
+                proc.filter = filter_val;
+                proc.childp = process_contact_plist_put(
+                    proc.childp,
+                    ProcessKeyword::Filter.value(),
+                    proc.filter,
+                )?;
+            }
+            if !sentinel_val.is_nil() {
+                proc.sentinel = sentinel_val;
+                proc.childp = process_contact_plist_put(
+                    proc.childp,
+                    ProcessKeyword::Sentinel.value(),
+                    proc.sentinel,
+                )?;
+            }
+            if !log_val.is_nil() {
+                proc.log = log_val;
+                proc.childp =
+                    process_contact_plist_put(proc.childp, ProcessKeyword::Log.value(), proc.log)?;
+            }
+            if !buffer.is_nil() {
+                proc.childp =
+                    process_contact_plist_put(proc.childp, ProcessKeyword::Buffer.value(), buffer)?;
+            }
+            apply_connection_process_flags(proc, noquery, stop);
+        }
+        if let Some(parameters) = tls_parameters.clone() {
+            upgrade_process_to_tls::<RustlsBackend>(
+                eval,
+                id,
+                &parameters.client,
+                "make-network-process",
+                signal_gnutls_boot_error,
+            )?;
+        }
+        eval.processes().register_socket_fd(id).ok();
+        return Ok(Value::make_process(id));
+    }
+
+    contact = process_contact_plist_put(
+        contact,
+        ProcessKeyword::Remote.value(),
+        Value::heap_string(crate::emacs_core::fileio::path_to_lisp_file_name(
+            &service_path,
+        )),
+    )?;
+    contact = process_contact_plist_put(contact, ProcessKeyword::Local.value(), Value::string(""))?;
+
+    if nowait {
+        let start = start_nonblocking_unix_stream_socket(&service_path, &socket_options)?;
+        if let Ok(stream) = &start {
+            #[cfg(unix)]
+            {
+                contact = client_local_contact(contact, stream.as_raw_fd())?;
+            }
+            #[cfg(windows)]
+            {
+                let _ = stream;
+            }
+        }
+        let id = create_network_process_record(eval, name, buffer, resolved_coding)?;
+        let (processes, threads, mut buffers) = eval.processes_threads_and_buffer_view_mut();
+        processes.sync_process_mark(&mut buffers, id)?;
+        if let Some(proc) = processes.get_mut(id) {
+            proc.status = process_status_connect_value();
             proc.childp = contact;
             proc.plist = plist_val;
             proc.thread = current_thread_handle(threads);
@@ -2721,13 +2687,67 @@ pub(super) fn connect_local_socket_process(
                 proc.childp =
                     process_contact_plist_put(proc.childp, ProcessKeyword::Buffer.value(), buffer)?;
             }
+            match start {
+                Ok(stream) => {
+                    proc.live_io_mut()
+                        .set_network_socket(Some(NetworkSocket::UnixStream(stream)));
+                    proc.set_pending_network_connect(Some(PendingNetworkConnect::Local));
+                }
+                Err(err) => {
+                    proc.status = process_status_failed_value(io_error_status_code(&err));
+                }
+            }
             apply_connection_process_flags(proc, noquery, stop);
         }
-
-        eval.processes().register_socket_fd(id).ok();
-
-        Ok(Value::make_process(id))
+        if eval
+            .processes()
+            .get(id)
+            .is_some_and(|proc| proc.live_io().pending_network_connect().is_some())
+        {
+            eval.processes().register_socket_writable_fd(id).ok();
+        }
+        return Ok(Value::make_process(id));
     }
+
+    let stream = connect_unix_stream_socket(eval, &service_path, &socket_options)?;
+    #[cfg(unix)]
+    {
+        contact = client_local_contact(contact, stream.as_raw_fd())?;
+    }
+    let id = create_network_process_record(eval, name, buffer, resolved_coding)?;
+    let (processes, threads, mut buffers) = eval.processes_threads_and_buffer_view_mut();
+    processes.sync_process_mark(&mut buffers, id)?;
+    if let Some(proc) = processes.get_mut(id) {
+        proc.live_io_mut()
+            .set_network_socket(Some(NetworkSocket::UnixStream(stream)));
+        proc.status = process_status_run_value();
+        proc.childp = contact;
+        proc.plist = plist_val;
+        proc.thread = current_thread_handle(threads);
+        if !filter_val.is_nil() {
+            proc.filter = filter_val;
+            proc.childp = process_contact_plist_put(
+                proc.childp,
+                ProcessKeyword::Filter.value(),
+                proc.filter,
+            )?;
+        }
+        if !sentinel_val.is_nil() {
+            proc.sentinel = sentinel_val;
+            proc.childp = process_contact_plist_put(
+                proc.childp,
+                ProcessKeyword::Sentinel.value(),
+                proc.sentinel,
+            )?;
+        }
+        if !buffer.is_nil() {
+            proc.childp =
+                process_contact_plist_put(proc.childp, ProcessKeyword::Buffer.value(), buffer)?;
+        }
+        apply_connection_process_flags(proc, noquery, stop);
+    }
+    eval.processes().register_socket_fd(id).ok();
+    Ok(Value::make_process(id))
 }
 
 #[doc(hidden)]

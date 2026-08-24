@@ -3420,6 +3420,20 @@ pub(super) fn process_contact_plist_member(contact: Value, key: Value) -> Value 
     neovm_value::plist::plist_member(contact, &key)
 }
 
+pub(super) fn process_contact_server_p(proc: &Process) -> bool {
+    process_contact_plist_get(proc.childp, ProcessKeyword::Server.value()).is_truthy()
+}
+
+pub(super) fn pending_network_connect_has_ready_async_dns(pending: &PendingNetworkConnect) -> bool {
+    matches!(pending, PendingNetworkConnect::Dns(request) if request.is_ready())
+}
+
+pub(super) fn process_has_ready_async_dns(proc: &Process) -> bool {
+    proc.live_io()
+        .pending_network_connect()
+        .is_some_and(pending_network_connect_has_ready_async_dns)
+}
+
 #[derive(Debug)]
 pub(super) struct PendingNetworkConnectStarted {
     pub(super) stream: TcpStream,
@@ -3558,9 +3572,17 @@ pub(super) fn apply_network_socket_option_to_socket(
 
 #[cfg(not(any(unix, windows)))]
 pub(super) fn apply_network_socket_option_to_socket(
-    _socket: &Socket,
+    socket: &Socket,
     spec: NetworkSocketOptionSpec,
 ) -> EvalResult {
+    if spec.option == NetworkSocketOption::Reuseaddr {
+        let value = spec.value;
+        return socket
+            .set_reuse_address(value.is_truthy())
+            .map(|_| Value::T)
+            .map_err(|err| signal_network_option_io_error(spec.keyword, value, err));
+    }
+
     Err(signal(
         "error",
         vec![Value::string(format!(
@@ -3618,11 +3640,9 @@ pub(super) fn apply_network_socket_option_to_process(
             NetworkSocket::SeqpacketListener(socket) => {
                 apply_network_socket_option_to_socket(&SockRef::from(socket), spec)
             }
-            #[cfg(unix)]
             NetworkSocket::UnixStream(stream) => {
                 apply_network_socket_option_to_socket(&SockRef::from(stream), spec)
             }
-            #[cfg(unix)]
             NetworkSocket::UnixListener(listener) => {
                 apply_network_socket_option_to_socket(&SockRef::from(listener), spec)
             }
@@ -3653,6 +3673,12 @@ pub(super) fn tcp_socket_domain(addr: SocketAddr) -> Domain {
 
 pub(super) fn network_socket_io_error(message: &str, err: std::io::Error) -> Flow {
     network_socket_io_error_with_name(message, Value::NIL, err)
+}
+
+pub(super) fn network_socket_prepare_error(path: &Path, err: std::io::Error) -> Flow {
+    let path = path.to_string_lossy().into_owned();
+    let message = format!("Cannot prepare server socket directory `{path}`");
+    signal_process_io(&message, Some(&path), err)
 }
 
 /// Translate a socket errno through the same boundary as GNU
@@ -4059,16 +4085,30 @@ pub(super) fn connect_tcp_stream_host(
     }))
 }
 
-#[cfg(unix)]
+pub(super) fn tcp_server_socket_options(
+    options: &[NetworkSocketOptionSpec],
+) -> Vec<NetworkSocketOptionSpec> {
+    let mut effective = options.to_vec();
+    if !network_socket_options_include(&effective, NetworkSocketOption::Reuseaddr) {
+        effective.push(NetworkSocketOptionSpec {
+            keyword: ProcessKeyword::Reuseaddr,
+            option: NetworkSocketOption::Reuseaddr,
+            value: Value::T,
+        });
+    }
+    effective
+}
 pub(super) fn bind_unix_listener_socket(
     path: &Path,
     backlog: i32,
     options: &[NetworkSocketOptionSpec],
-) -> Result<UnixListener, Flow> {
+) -> Result<Socket, Flow> {
+    local_socket::prepare_server_path(path)
+        .map_err(|err| network_socket_prepare_error(path, err))?;
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
         .map_err(|err| network_socket_io_error("Cannot create server socket", err))?;
     apply_network_socket_options(&socket, options)?;
-    let sock_addr = SockAddr::unix(path)
+    let sock_addr = local_socket::sockaddr_for_path(path)
         .map_err(|err| network_socket_io_error("Cannot bind server socket", err))?;
     socket
         .bind(&sock_addr)
@@ -4082,16 +4122,15 @@ pub(super) fn bind_unix_listener_socket(
     Ok(socket.into())
 }
 
-#[cfg(unix)]
 pub(super) fn connect_unix_stream_socket(
     eval: &mut neovm_eval::emacs_core::eval::Context,
     path: &Path,
     options: &[NetworkSocketOptionSpec],
-) -> Result<UnixStream, Flow> {
+) -> Result<Socket, Flow> {
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
         .map_err(|err| network_socket_io_error("Cannot create client socket", err))?;
     apply_network_socket_options(&socket, options)?;
-    let sock_addr = SockAddr::unix(path)
+    let sock_addr = local_socket::sockaddr_for_path(path)
         .map_err(|err| network_socket_io_error("make client process failed", err))?;
     eval.with_reclaim_suspended_for_os_wait("connect_unix_stream_socket", |_| {
         socket.connect(&sock_addr)
@@ -4103,18 +4142,17 @@ pub(super) fn connect_unix_stream_socket(
     Ok(socket.into())
 }
 
-#[cfg(unix)]
 pub(super) fn start_nonblocking_unix_stream_socket(
     path: &Path,
     options: &[NetworkSocketOptionSpec],
-) -> Result<Result<UnixStream, std::io::Error>, Flow> {
+) -> Result<Result<Socket, std::io::Error>, Flow> {
     let socket = Socket::new(Domain::UNIX, Type::STREAM, None)
         .map_err(|err| network_socket_io_error("Cannot create client socket", err))?;
     apply_network_socket_options(&socket, options)?;
     socket
         .set_nonblocking(true)
         .map_err(|err| network_socket_io_error("set_nonblocking", err))?;
-    let sock_addr = SockAddr::unix(path)
+    let sock_addr = local_socket::sockaddr_for_path(path)
         .map_err(|err| network_socket_io_error("make client process failed", err))?;
     match socket.connect(&sock_addr) {
         Ok(()) => Ok(Ok(socket.into())),
@@ -6268,6 +6306,15 @@ impl SystemProcessExt for ProcessManager {
 
     fn deactivate_network_process_io(&mut self, id: ProcessId) {
         if let Some(proc) = self.get_mut(id) {
+            #[cfg(windows)]
+            if matches!(
+                proc.live_io().network_socket().map(|s| &**s),
+                Some(NetworkSocket::UnixListener(_))
+            ) {
+                if let Some(path) = proc.take_windows_listener_path() {
+                    let _ = std::fs::remove_file(path);
+                }
+            }
             proc.live_io_mut().set_tls_stream(None);
             proc.live_io_mut().set_network_socket(None);
             if i64::from(proc.gnutls_initstage) >= i64::from(GnutlsInitStage::Init) {
@@ -7771,15 +7818,10 @@ impl SystemProcessInternalExt
                 remote_addr: SockAddr,
                 local_addr: Option<SockAddr>,
             },
-            #[cfg(unix)]
             Unix {
-                stream: UnixStream,
-                /// `conv_sockaddr_to_lisp` of the peer (GNU uses accept's
-                /// address; getpeername reads the same kernel value).
-                remote: Option<Value>,
-                /// The same for the local end, present only when
-                /// `getsockname` succeeded (src/process.c:5112-5116).
-                local: Option<Value>,
+                stream: Socket,
+                remote_addr: SockAddr,
+                local_addr: Option<SockAddr>,
             },
         }
 
@@ -7827,22 +7869,12 @@ impl SystemProcessInternalExt
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
                         Err(_) => Ok(None),
                     },
-                    #[cfg(unix)]
                     Some(NetworkSocket::UnixListener(listener)) => match listener.accept() {
-                        Ok((stream, _)) => {
-                            let fd = stream.as_raw_fd();
-                            Ok(Some(AcceptedSocket::Unix {
-                                remote: super::bootstrap_vars::unix_socket_endpoint_value(
-                                    fd,
-                                    super::sys::net::SocketEnd::Peer,
-                                ),
-                                local: super::bootstrap_vars::unix_socket_endpoint_value(
-                                    fd,
-                                    super::sys::net::SocketEnd::Local,
-                                ),
-                                stream,
-                            }))
-                        }
+                        Ok((stream, remote_addr)) => Ok(Some(AcceptedSocket::Unix {
+                            local_addr: listener.local_addr().ok(),
+                            remote_addr,
+                            stream,
+                        })),
                         Err(err) if err.kind() == std::io::ErrorKind::WouldBlock => Ok(None),
                         Err(_) => Ok(None),
                     },
@@ -8024,35 +8056,52 @@ impl SystemProcessInternalExt
                         )
                     }
                 }
-                #[cfg(unix)]
                 AcceptedSocket::Unix {
                     stream,
-                    remote,
-                    local,
+                    remote_addr,
+                    local_addr,
                 } => {
                     let _ = stream.set_nonblocking(true);
+                    let remote_name = socket2_unix_sockaddr_to_runtime_string(Some(&remote_addr));
+                    let local_name = socket2_unix_sockaddr_to_runtime_string(local_addr.as_ref());
+                    let local_name = if local_name.is_empty() {
+                        let local = process_contact_plist_get(
+                            server_contact,
+                            ProcessKeyword::Local.value(),
+                        );
+                        let local = if local.is_nil() {
+                            process_contact_plist_get(
+                                server_contact,
+                                ProcessKeyword::Service.value(),
+                            )
+                        } else {
+                            local
+                        };
+                        local
+                            .as_lisp_string()
+                            .map(|path| neovm_value::emacs_char::to_utf8_lossy(path.as_bytes()))
+                            .unwrap_or(local_name)
+                    } else {
+                        local_name
+                    };
                     contact = process_contact_plist_put(
                         contact,
                         ProcessKeyword::Host.value(),
                         Value::NIL,
                     )
                     .unwrap_or(contact);
-                    if let Some(remote) = remote {
-                        contact = process_contact_plist_put(
-                            contact,
-                            ProcessKeyword::Remote.value(),
-                            remote,
-                        )
-                        .unwrap_or(contact);
-                    }
-                    if let Some(local) = local {
-                        contact = process_contact_plist_put(
-                            contact,
-                            ProcessKeyword::Local.value(),
-                            local,
-                        )
-                        .unwrap_or(contact);
-                    }
+                    contact = process_contact_plist_put(
+                        contact,
+                        ProcessKeyword::Remote.value(),
+                        Value::string(&remote_name),
+                    )
+                    .unwrap_or(contact);
+                    contact = process_contact_plist_put(
+                        contact,
+                        ProcessKeyword::Local.value(),
+                        Value::string(&local_name),
+                    )
+                    .unwrap_or(contact);
 
                     let prefix = format!("{} <", server_name);
                     let sequence = self
@@ -9437,7 +9486,7 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
     /// set, rather than being revisited by every later walk forever.
     fn notify_processes_with_unnotified_status_change(
         &mut self,
-        target_process: Option<ProcessId>,
+        _target_process: Option<ProcessId>,
     ) -> Result<ProcessOutputServiceOutcome, Flow> {
         if !self.processes().has_unnotified_status_change() {
             return Ok(ProcessOutputServiceOutcome::default());
@@ -9460,7 +9509,7 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
         // `status_notify` itself: it drains the process's remaining output
         // (:7896-7909) and then runs the sentinel, so the status is what the
         // visit is FOR.
-        self.poll_process_output_for_status_notification(visit, target_process, true)
+        self.poll_process_output_for_status_notification(visit, _target_process, true)
     }
 
     fn finish_process_tls_handshake(
@@ -9540,7 +9589,6 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
         let target_process = request.target_process();
         let mut outcome = ProcessOutputServiceOutcome::default();
         let mut newly_ready_tls_ids = Vec::new();
-
         let writable_processes = request.ready_processes(events.writable_processes_ref().to_vec());
         for pid in writable_processes {
             match {
@@ -9650,7 +9698,6 @@ impl ProcessContextExt for neovm_eval::emacs_core::eval::Context {
                     .absorb(self.notify_processes_with_unnotified_status_change(target_process)?);
             }
         }
-
         Ok(outcome)
     }
 
@@ -10183,11 +10230,11 @@ impl ProcessContextInternalExt for neovm_eval::emacs_core::eval::Context {
                 }
                 continue;
             }
-            if self
+            let has_pending_status = self
                 .processes()
                 .get(pid)
-                .is_some_and(|process| process.status_notify_pending)
-            {
+                .is_some_and(|process| process.status_notify_pending);
+            if has_pending_status {
                 // GNU's `status_notify` walks the process alist newest-first,
                 // and an implicit `:stderr` pipe is created BEFORE the process
                 // that owns it, so within one notification pass the owner's
@@ -10238,7 +10285,9 @@ impl ProcessContextInternalExt for neovm_eval::emacs_core::eval::Context {
                                 continue;
                             }
                         }
-                        ProcessOutputDrainDisposition::Blocked => continue,
+                        ProcessOutputDrainDisposition::Blocked => {
+                            continue;
+                        }
                         ProcessOutputDrainDisposition::Terminal => {}
                     }
                     outcome.absorb(self.run_process_status_notification(pid, target_process)?);
@@ -10257,9 +10306,7 @@ impl ProcessContextInternalExt for neovm_eval::emacs_core::eval::Context {
                         ProcessOutputDrainDisposition::Terminal => {}
                     }
                 }
-                {
-                    outcome.absorb(self.run_process_status_notification(pid, target_process)?);
-                }
+                outcome.absorb(self.run_process_status_notification(pid, target_process)?);
                 continue;
             }
             // A child status transition (exit, signal, stop, continued) is

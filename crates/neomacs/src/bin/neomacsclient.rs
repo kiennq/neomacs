@@ -3,9 +3,9 @@ use std::ffi::{CStr, OsStr, OsString};
 use std::fs;
 use std::io::{self, BufRead, BufReader, Read, Write};
 use std::net::{Ipv4Addr, SocketAddrV4, TcpStream};
-use std::path::Path;
-#[cfg(unix)]
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(windows)]
+use std::process::Stdio;
 use std::process::{self, Command};
 use std::time::Duration;
 
@@ -15,6 +15,7 @@ use std::sync::atomic::{AtomicI32, Ordering};
 use std::sync::{Arc, Mutex};
 
 use neovm_core::GNU_EMACS_VERSION;
+use neovm_core::local_socket::{connect_stream, socket_path_for_name, stream_supported};
 
 #[cfg(unix)]
 #[path = "../client_daemon.rs"]
@@ -72,6 +73,8 @@ enum ClientError {
     GnuFatal(String),
     /// Neomacs diagnostics keep the historical `*ERROR*:` prefix.
     Message(String),
+    /// No connection was made, so a fallback cannot replay a sent request.
+    Unavailable(String),
 }
 
 impl From<String> for ClientError {
@@ -132,7 +135,7 @@ impl TtyIdentity {
     }
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone)]
 struct Options {
     nowait: bool,
     quiet: bool,
@@ -225,7 +228,7 @@ fn main() {
             eprintln!("{prog}: {message}");
             1
         }
-        Err(ClientError::Message(message)) => {
+        Err(ClientError::Message(message) | ClientError::Unavailable(message)) => {
             eprintln!("*ERROR*: {message}");
             1
         }
@@ -240,6 +243,13 @@ fn run(argv: Vec<OsString>) -> Result<(), ClientError> {
         .unwrap_or("neomacsclient")
         .to_string();
     let options = parse_options(&prog, argv.into_iter().skip(1))?;
+
+    #[cfg(not(unix))]
+    if options.frame == FrameRequest::NewTty {
+        return Err(ClientError::Message(format!(
+            "{prog}: creating a TTY frame is not supported on this platform"
+        )));
+    }
 
     if !(options.eval || options.frame.creates_frame() || !options.args.is_empty()) {
         return Err(ClientError::Message(format!(
@@ -408,25 +418,89 @@ Options:
     );
 }
 
-fn run_client(prog: &str, options: Options) -> Result<(), ClientError> {
-    if let Some(server_file) = options
+#[derive(Debug, PartialEq, Eq)]
+enum ServerTarget {
+    Local(PathBuf),
+    Tcp(PathBuf),
+}
+
+fn resolve_server_target(options: &Options) -> Result<ServerTarget, String> {
+    resolve_server_target_with(options, stream_supported())
+}
+
+fn resolve_server_target_with(
+    options: &Options,
+    local_supported: bool,
+) -> Result<ServerTarget, String> {
+    if let Some(server_file) = selected_server_file(options) {
+        return Ok(ServerTarget::Tcp(PathBuf::from(server_file)));
+    }
+
+    let name = selected_socket_name(options);
+    if local_supported {
+        return match socket_path_for_name(&name) {
+            Ok(path) => Ok(ServerTarget::Local(path)),
+            Err(error)
+                if cfg!(windows)
+                    && !is_path_like_socket_name(&name)
+                    && error.to_string() == "no usable local socket directory" =>
+            {
+                Ok(ServerTarget::Tcp(PathBuf::from(name)))
+            }
+            Err(error) => Err(format!(
+                "cannot resolve local socket path for {name}: {error}"
+            )),
+        };
+    }
+
+    Ok(ServerTarget::Tcp(PathBuf::from(name)))
+}
+
+fn is_path_like_socket_name(name: &str) -> bool {
+    let path = Path::new(name);
+    path.is_absolute() || name.contains('/') || name.contains('\\')
+}
+
+fn selected_server_file(options: &Options) -> Option<String> {
+    options
         .server_file
         .clone()
         .or_else(|| env::var("EMACS_SERVER_FILE").ok())
-    {
-        return run_tcp_client(prog, options, &server_file);
-    }
+}
 
+fn selected_socket_name(options: &Options) -> String {
+    options
+        .socket_name
+        .clone()
+        .or_else(|| env::var("EMACS_SOCKET_NAME").ok())
+        .unwrap_or_else(|| "server".to_string())
+}
+
+fn run_client(prog: &str, options: Options) -> Result<(), ClientError> {
     #[cfg(unix)]
     {
-        run_unix_client(prog, options)
+        if let Some(server_file) = selected_server_file(&options) {
+            return match run_tcp_client(&options, &server_file) {
+                Err(ClientError::Unavailable(message)) => {
+                    fail_or_alternate(prog, &options, &message).map_err(ClientError::Message)
+                }
+                result => result,
+            };
+        }
+        return run_unix_client(prog, options);
     }
 
-    // Native GNU Windows has no local-socket branch and tries the implicit
-    // server file (emacsclient.c:1710-1718).
     #[cfg(windows)]
     {
-        run_tcp_client(prog, options, "server")
+        match try_client(prog, &options) {
+            Err(ClientError::Unavailable(_)) if options.alternate_editor.as_deref() == Some("") => {
+                start_daemon_and_retry(prog, options).map_err(ClientError::Message)
+            }
+            Err(ClientError::Unavailable(message)) => {
+                fail_or_alternate(prog, &options, &message).map_err(ClientError::Message)
+            }
+            result => result,
+        }
     }
 
     #[cfg(not(any(unix, windows)))]
@@ -509,11 +583,51 @@ fn run_unix_client(prog: &str, options: Options) -> Result<(), ClientError> {
     }
 }
 
-fn run_tcp_client(prog: &str, options: Options, server_file: &str) -> Result<(), ClientError> {
+#[cfg(windows)]
+fn run_windows_local_client(options: &Options, socket: &Path) -> Result<(), ClientError> {
+    let mut stream = match connect_stream(socket) {
+        Ok(stream) => stream,
+        Err(error) => {
+            return Err(ClientError::Unavailable(format!(
+                "can't connect to {}: {error}",
+                socket.display()
+            )));
+        }
+    };
+    stream
+        .set_read_timeout(Some(options.reply_timeout()))
+        .map_err(|error| ClientError::Message(format!("failed to set socket timeout: {error}")))?;
+
+    let mut skip_line_feed = true;
+    let display = effective_display(options);
+    let attempt = resolve_attempt(options, display.is_some(), None);
+    let plan = build_request(
+        options,
+        &attempt,
+        display.as_deref(),
+        TtyIdentity::from_stdout(),
+    )?;
+    stream
+        .write_all(&plan.request)
+        .map_err(|error| ClientError::Message(format!("failed to send request: {error}")))?;
+    match read_responses(
+        &mut stream,
+        options,
+        None,
+        &mut io::stdout().lock(),
+        &mut io::stderr().lock(),
+        &mut skip_line_feed,
+    )? {
+        ReplyOutcome::Done => Ok(()),
+        ReplyOutcome::WindowSystemUnsupported => Err(window_system_unsupported()),
+    }
+}
+
+fn run_tcp_client(options: &Options, server_file: &str) -> Result<(), ClientError> {
     let config = match read_tcp_server_config(server_file) {
         Ok(config) => config,
         Err(TcpConfigError::Unavailable(message)) => {
-            return fail_or_alternate(prog, &options, &message).map_err(ClientError::Message);
+            return Err(ClientError::Unavailable(message));
         }
         Err(TcpConfigError::InvalidConfiguration) => {
             return Err(ClientError::GnuFatal("invalid configuration info".into()));
@@ -527,12 +641,10 @@ fn run_tcp_client(prog: &str, options: Options, server_file: &str) -> Result<(),
     let mut stream = match TcpStream::connect(SocketAddrV4::new(config.host, config.port)) {
         Ok(stream) => stream,
         Err(err) => {
-            return fail_or_alternate(
-                prog,
-                &options,
-                &format!("can't connect to {}:{}: {err}", config.host, config.port),
-            )
-            .map_err(ClientError::Message);
+            return Err(ClientError::Unavailable(format!(
+                "can't connect to {}:{}: {err}",
+                config.host, config.port
+            )));
         }
     };
     stream
@@ -542,10 +654,10 @@ fn run_tcp_client(prog: &str, options: Options, server_file: &str) -> Result<(),
     let mut retry: Option<FrameTransport> = None;
     let mut skip_line_feed = true;
     loop {
-        let display = effective_display(&options);
-        let attempt = resolve_attempt(&options, display.is_some(), retry);
+        let display = effective_display(options);
+        let attempt = resolve_attempt(options, display.is_some(), retry);
         let plan = build_request(
-            &options,
+            options,
             &attempt,
             display.as_deref(),
             TtyIdentity::from_stdout(),
@@ -584,16 +696,24 @@ fn run_tcp_client(prog: &str, options: Options, server_file: &str) -> Result<(),
             .map_err(|err| format!("failed to send request to server: {err}"))?;
         match read_responses(
             &mut stream,
-            &options,
+            options,
             lifecycle.as_ref(),
             &mut io::stdout().lock(),
             &mut io::stderr().lock(),
             &mut skip_line_feed,
         )? {
             ReplyOutcome::Done => return Ok(()),
+            #[cfg(windows)]
+            ReplyOutcome::WindowSystemUnsupported => return Err(window_system_unsupported()),
+            #[cfg(not(windows))]
             ReplyOutcome::WindowSystemUnsupported => retry = Some(FrameTransport::Tty),
         }
     }
+}
+
+#[cfg(windows)]
+fn window_system_unsupported() -> ClientError {
+    ClientError::Message("server does not support creating a window-system frame".into())
 }
 
 const AUTH_KEY_LENGTH: usize = 64;
@@ -689,19 +809,22 @@ fn open_tcp_server_file(server_file: &str) -> Option<fs::File> {
     if path.is_absolute() {
         return fs::File::open(path).ok();
     }
-    let home = env::var_os("HOME");
-    let xdg = env::var_os("XDG_CONFIG_HOME");
-    let config = open_tcp_server_file_in(home.as_deref(), xdg.as_deref(), server_file);
     #[cfg(windows)]
-    let config = config.or_else(|| {
-        let appdata = env::var_os("APPDATA");
-        open_tcp_server_file_in(appdata.as_deref(), xdg.as_deref(), server_file)
-    });
-    config
+    {
+        tcp_server_file_candidates(server_file)
+            .iter()
+            .find_map(|path| fs::File::open(path).ok())
+    }
+    #[cfg(not(windows))]
+    {
+        let home = env::var_os("HOME");
+        let xdg = env::var_os("XDG_CONFIG_HOME");
+        open_tcp_server_file_in(home.as_deref(), xdg.as_deref(), server_file)
+    }
 }
 
-/// GNU open_config (emacsclient.c:969-998), called first for HOME, then on
-/// Windows for APPDATA if neither HOME/XDG candidate could be opened.
+/// GNU open_config (emacsclient.c:969-998).
+#[cfg(not(windows))]
 fn open_tcp_server_file_in(
     home: Option<&OsStr>,
     xdg: Option<&OsStr>,
@@ -722,39 +845,64 @@ fn open_tcp_server_file_in(
     }
 }
 
+fn tcp_server_file_candidates(name: &str) -> Vec<PathBuf> {
+    let xdg = env::var_os("XDG_CONFIG_HOME")
+        .filter(|value| !value.is_empty())
+        .map(PathBuf::from);
+    #[cfg(windows)]
+    {
+        let home = |name| {
+            env::var_os(name)
+                .filter(|value| !value.is_empty())
+                .map(PathBuf::from)
+        };
+        let home_dir = home("HOME");
+        let mut candidates =
+            tcp_server_file_candidates_from_paths(name, home_dir.as_deref(), xdg.as_deref());
+        for dir in [home("APPDATA"), home("USERPROFILE")].into_iter().flatten() {
+            candidates.extend(tcp_server_file_candidates_from_paths(
+                name,
+                Some(&dir),
+                None,
+            ));
+        }
+        if candidates.is_empty() {
+            candidates = tcp_server_file_candidates_from_paths(name, Some(Path::new(r"C:\")), None);
+        }
+        candidates
+    }
+    #[cfg(not(windows))]
+    {
+        let home = env::var_os("HOME")
+            .filter(|value| !value.is_empty())
+            .map(PathBuf::from);
+        tcp_server_file_candidates_from_paths(name, home.as_deref(), xdg.as_deref())
+    }
+}
+
+fn tcp_server_file_candidates_from_paths(
+    name: &str,
+    home: Option<&Path>,
+    xdg: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut candidates = Vec::with_capacity(3);
+    if let Some(home) = home {
+        candidates.push(home.join(".emacs.d").join("server").join(name));
+    }
+    if let Some(xdg) = xdg {
+        candidates.push(xdg.join("emacs").join("server").join(name));
+    }
+    if let Some(home) = home {
+        candidates.push(home.join(".config").join("emacs").join("server").join(name));
+    }
+    candidates
+}
+
 #[cfg(unix)]
 fn resolve_socket_path(options: &Options) -> Result<PathBuf, String> {
-    if let Some(socket) = options
-        .socket_name
-        .clone()
-        .or_else(|| env::var("EMACS_SOCKET_NAME").ok())
-    {
-        return Ok(socket_path_from_name(&socket));
-    }
-
-    Ok(socket_path_from_name("server"))
-}
-
-#[cfg(unix)]
-fn socket_path_from_name(name: &str) -> PathBuf {
-    let path = Path::new(name);
-    if path.components().count() > 1 || path.is_absolute() {
-        return path.to_path_buf();
-    }
-
-    if let Ok(runtime_dir) = env::var("XDG_RUNTIME_DIR") {
-        return Path::new(&runtime_dir).join("emacs").join(name);
-    }
-
-    let tmp = env::var_os("TMPDIR").unwrap_or_else(|| OsString::from("/tmp"));
-    PathBuf::from(tmp)
-        .join(format!("emacs{}", effective_uid()))
-        .join(name)
-}
-
-#[cfg(unix)]
-fn effective_uid() -> u32 {
-    unsafe { libc::geteuid() }
+    let name = selected_socket_name(options);
+    socket_path_for_name(&name)
+        .map_err(|error| format!("cannot resolve local socket path for {name}: {error}"))
 }
 
 /// One attempt's resolved shape: what to ask for, and whether the server may
@@ -921,7 +1069,7 @@ fn effective_display(options: &Options) -> Option<String> {
         return Some(display.clone());
     }
     if options.frame.requests_window_system() {
-        return env::var("WAYLAND_DISPLAY")
+        let display = env::var("WAYLAND_DISPLAY")
             .ok()
             .filter(|display| !display.is_empty())
             .or_else(|| {
@@ -929,6 +1077,14 @@ fn effective_display(options: &Options) -> Option<String> {
                     .ok()
                     .filter(|display| !display.is_empty())
             });
+        #[cfg(windows)]
+        {
+            return display.or_else(|| Some("neomacs".to_string()));
+        }
+        #[cfg(not(windows))]
+        {
+            return display;
+        }
     }
     None
 }
@@ -1353,24 +1509,265 @@ mod transport_tests;
 #[path = "neomacsclient/tests/alternate_editor_test.rs"]
 mod alternate_editor_tests;
 
+fn selected_server_name(options: &Options) -> String {
+    if let Some(server_file) = selected_server_file(options) {
+        if let Some(name) = Path::new(&server_file)
+            .file_name()
+            .filter(|name| !name.is_empty())
+        {
+            return name.to_string_lossy().into_owned();
+        }
+        return server_file;
+    }
+
+    selected_socket_name(options)
+}
+
+fn elisp_string_literal(value: &str) -> String {
+    use std::fmt::Write as _;
+
+    let mut literal = String::with_capacity(value.len() + 2);
+    literal.push('"');
+    for ch in value.chars() {
+        match ch {
+            '\\' => literal.push_str(r"\\"),
+            '"' => literal.push_str(r#"\""#),
+            '\n' => literal.push_str(r"\n"),
+            '\r' => literal.push_str(r"\r"),
+            '\t' => literal.push_str(r"\t"),
+            '\x08' => literal.push_str(r"\b"),
+            '\x0c' => literal.push_str(r"\f"),
+            ch if ch.is_control() => {
+                write!(literal, r"\u{:04X}", ch as u32).expect("writing to String cannot fail");
+            }
+            ch => literal.push(ch),
+        }
+    }
+    literal.push('"');
+    literal
+}
+
+fn daemon_arguments(options: &Options) -> Result<Vec<OsString>, String> {
+    daemon_arguments_with(options, stream_supported())
+}
+
+fn daemon_arguments_with(
+    options: &Options,
+    local_supported: bool,
+) -> Result<Vec<OsString>, String> {
+    let daemon_name = selected_server_name(options);
+    let daemon_argument = OsString::from(format!("--daemon={daemon_name}"));
+
+    if let Some(server_file) = selected_server_file(options) {
+        let server_file = daemon_server_file(&server_file)?;
+        let parent = server_file.parent().unwrap_or_else(|| Path::new("."));
+        let config = format!(
+            "(setq server-use-tcp t server-auth-dir {})",
+            elisp_string_literal(&parent.to_string_lossy())
+        );
+        return Ok(vec![
+            OsString::from("--eval"),
+            OsString::from(config),
+            daemon_argument,
+        ]);
+    }
+
+    if cfg!(windows) && !local_supported {
+        let server_file = daemon_server_file(&selected_server_name(options))?;
+        let parent = server_file.parent().unwrap_or_else(|| Path::new("."));
+        let config = format!(
+            "(setq server-use-tcp t server-auth-dir {})",
+            elisp_string_literal(&parent.to_string_lossy())
+        );
+        return Ok(vec![
+            OsString::from("--eval"),
+            OsString::from(config),
+            daemon_argument,
+        ]);
+    }
+
+    Ok(vec![daemon_argument])
+}
+
+fn daemon_server_file(server_file: &str) -> Result<PathBuf, String> {
+    let path = Path::new(server_file);
+    if path.is_absolute() {
+        return Ok(path.to_path_buf());
+    }
+
+    let mut candidates = tcp_server_file_candidates(server_file);
+    if let Some(existing) = candidates.iter().find(|candidate| candidate.exists()) {
+        return Ok(existing.clone());
+    }
+
+    candidates
+        .drain(..)
+        .next()
+        .ok_or_else(|| format!("cannot determine an authentication directory for {server_file}"))
+}
+
+fn find_neomacs_executable() -> Result<PathBuf, String> {
+    let mut candidates = Vec::new();
+    let executable_names: &[&str] = if cfg!(windows) {
+        &["neomacs.exe", "neomacs"]
+    } else {
+        &["neomacs"]
+    };
+    for variable in ["NEOMACS", "EMACS"] {
+        if let Some(path) = env::var_os(variable).filter(|path| !path.is_empty()) {
+            candidates.push(PathBuf::from(path));
+        }
+    }
+
+    if let Ok(current_exe) = env::current_exe()
+        && let Some(parent) = current_exe.parent()
+    {
+        candidates.extend(executable_names.iter().map(|name| parent.join(name)));
+    }
+
+    if let Some(path) = env::var_os("PATH") {
+        candidates.extend(env::split_paths(&path).flat_map(|directory| {
+            executable_names
+                .iter()
+                .map(move |name| directory.join(name))
+        }));
+    }
+
+    candidates
+        .into_iter()
+        .find(|candidate| candidate.exists())
+        .ok_or_else(|| {
+            "could not find neomacs executable (checked NEOMACS, EMACS, the sibling executable, and PATH)"
+                .to_string()
+        })
+}
+
+#[cfg(windows)]
+fn start_daemon_and_retry(prog: &str, options: Options) -> Result<(), String> {
+    let executable = find_neomacs_executable().map_err(|err| format!("{prog}: {err}"))?;
+    start_daemon_and_retry_with_runner(prog, options, &executable, |executable, args| {
+        #[cfg(windows)]
+        clear_standard_handle_inheritance()?;
+        let mut command = Command::new(executable);
+        command.args(args);
+        #[cfg(windows)]
+        command
+            .stdin(Stdio::null())
+            .stdout(Stdio::null())
+            .stderr(Stdio::null());
+        let status = command
+            .status()
+            .map_err(|err| format!("failed to launch daemon: {err}"))?;
+        Ok(status.success())
+    })
+}
+
+#[cfg(windows)]
+fn clear_standard_handle_inheritance() -> Result<(), String> {
+    use windows_sys::Win32::Foundation::{
+        HANDLE_FLAG_INHERIT, INVALID_HANDLE_VALUE, SetHandleInformation,
+    };
+    use windows_sys::Win32::System::Console::{
+        GetStdHandle, STD_ERROR_HANDLE, STD_INPUT_HANDLE, STD_OUTPUT_HANDLE,
+    };
+
+    for kind in [STD_INPUT_HANDLE, STD_OUTPUT_HANDLE, STD_ERROR_HANDLE] {
+        let handle = unsafe { GetStdHandle(kind) };
+        if handle.is_null() || handle == INVALID_HANDLE_VALUE {
+            continue;
+        }
+        if unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT, 0) } == 0 {
+            return Err(format!(
+                "failed to detach standard handle inheritance: {}",
+                io::Error::last_os_error()
+            ));
+        }
+    }
+    Ok(())
+}
+
+#[cfg(any(windows, test))]
+fn start_daemon_and_retry_with_runner<F>(
+    prog: &str,
+    options: Options,
+    executable: &Path,
+    run_daemon: F,
+) -> Result<(), String>
+where
+    F: FnOnce(&Path, &[OsString]) -> Result<bool, String>,
+{
+    let daemon_arguments = daemon_arguments(&options)?;
+    let launch_result = run_daemon(executable, &daemon_arguments);
+
+    match try_client(prog, &options) {
+        Ok(()) => Ok(()),
+        Err(
+            ClientError::Message(message)
+            | ClientError::GnuFatal(message)
+            | ClientError::Unavailable(message),
+        ) => match launch_result {
+            Ok(true) => Err(format!("{prog}: {message}")),
+            Ok(false) => Err(format!(
+                "{prog}: daemon command exited unsuccessfully; {message}"
+            )),
+            Err(launch_error) => Err(format!("{prog}: {launch_error}; {message}")),
+        },
+    }
+}
+
+#[cfg(any(windows, test))]
+#[allow(unused_variables)] // Only the Unix test runner invokes run_unix_client.
+fn try_client(prog: &str, options: &Options) -> Result<(), ClientError> {
+    match resolve_server_target(options).map_err(ClientError::Message)? {
+        #[cfg(windows)]
+        ServerTarget::Local(socket) => match run_windows_local_client(options, &socket) {
+            Err(local @ ClientError::Unavailable(_))
+                if options.socket_name.is_none() && env::var_os("EMACS_SOCKET_NAME").is_none() =>
+            {
+                match run_tcp_client(options, "server") {
+                    Err(ClientError::Unavailable(_)) => Err(local),
+                    result => result,
+                }
+            }
+            result => result,
+        },
+        #[cfg(all(test, unix))]
+        ServerTarget::Local(_) => {
+            let mut options = options.clone();
+            options.alternate_editor = None;
+            run_unix_client(prog, options)
+        }
+        #[cfg(not(any(windows, unix)))]
+        ServerTarget::Local(_) => Err(ClientError::Message(
+            "local socket mode is unsupported on this platform".into(),
+        )),
+        ServerTarget::Tcp(server_file) => run_tcp_client(options, &server_file.to_string_lossy()),
+    }
+}
+
 fn fail_or_alternate(prog: &str, options: &Options, message: &str) -> Result<(), String> {
     let Some(alternate) = &options.alternate_editor else {
         return Err(format!("{prog}: {message}"));
     };
     if alternate.is_empty() {
+        #[cfg(unix)]
         return Err(format!(
             "{prog}: automatic daemon startup requires a local Unix server socket"
         ));
+        #[cfg(windows)]
+        return Err(format!("{prog}: {message}"));
+        #[cfg(not(any(unix, windows)))]
+        return Err(format!("{prog}: {message}"));
     }
 
-    let tokens = alternate_editor_tokens(alternate);
-    let Some((executable, arguments)) = tokens.split_first() else {
-        return Err(format!("{prog}: alternate editor contains no executable"));
-    };
-    let mut command = Command::new(executable);
-    command.args(arguments).args(&options.args);
     #[cfg(unix)]
     {
+        let tokens = alternate_editor_tokens(alternate);
+        let Some((executable, arguments)) = tokens.split_first() else {
+            return Err(format!("{prog}: alternate editor contains no executable"));
+        };
+        let mut command = Command::new(executable);
+        command.args(arguments).args(&options.args);
         use std::os::unix::process::CommandExt;
         // GNU `execvp`s the alternate editor: the client *becomes* it, so the
         // editor's exit status is the client's and its terminal stays intact
@@ -1380,9 +1777,13 @@ fn fail_or_alternate(prog: &str, options: &Options, message: &str) -> Result<(),
             "{prog}: error executing alternate editor \"{alternate}\": {error}"
         ))
     }
-    #[cfg(not(unix))]
+    #[cfg(windows)]
     {
-        let status = command
+        let (shell, shell_arg) = ("cmd", "/C");
+        let status = Command::new(shell)
+            .arg(shell_arg)
+            .arg(alternate)
+            .args(&options.args)
             .status()
             .map_err(|err| format!("{prog}: failed to run alternate editor: {err}"))?;
         if status.success() {
@@ -1390,5 +1791,9 @@ fn fail_or_alternate(prog: &str, options: &Options, message: &str) -> Result<(),
         } else {
             Err(format!("{prog}: alternate editor exited with {status}"))
         }
+    }
+    #[cfg(not(any(unix, windows)))]
+    {
+        Err(format!("{prog}: alternate editor is unsupported"))
     }
 }

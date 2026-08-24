@@ -29,19 +29,27 @@ fn daemon_options_use_optional_inline_names_and_gnu_prefixes() {
     assert_eq!(parse_option("--da"), None);
     assert_eq!(parse_option("--fg-dae"), None);
     assert_eq!(parse_option("--daemon-other"), None);
-    assert_eq!(parse_option("-daemon=work"), None);
+    for (flag, background) in [
+        ("-daemon=work", true),
+        ("-bg-daemon=work", true),
+        ("-fg-daemon=work", false),
+    ] {
+        let startup =
+            super::super::parse_startup_options(["neomacs", flag].map(str::to_owned)).unwrap();
+        assert_eq!(
+            startup.daemon,
+            Some(Options {
+                background,
+                name: Some("work".into())
+            }),
+        );
+    }
 }
 
 #[test]
 fn daemon_startup_keeps_action_operands_and_normal_modes_distinct() {
     let startup = super::super::parse_startup_options(
-        [
-            "neomacs",
-            "--eval",
-            "\"--daemon=operand\"",
-            "--fg-daemon=work",
-        ]
-        .map(str::to_owned),
+        ["neomacs", "--eval", "--daemon=operand", "--fg-daemon=work"].map(str::to_owned),
     )
     .unwrap();
     assert_eq!(
@@ -55,7 +63,7 @@ fn daemon_startup_keeps_action_operands_and_normal_modes_distinct() {
     assert_eq!(startup.frontend, super::super::FrontendKind::Tty);
     assert_eq!(
         startup.forwarded_args,
-        vec!["neomacs", "--eval", "\"--daemon=operand\""]
+        vec!["neomacs", "--eval", "--daemon=operand"]
     );
     let batch =
         super::super::parse_startup_options(["neomacs", "--batch"].map(str::to_owned)).unwrap();
@@ -149,5 +157,68 @@ fn daemon_prepare_and_startup_run_require_unsafe_single_threaded_contract() {
         unsafe {
             super::super::run(super::super::RuntimeMode::Raw);
         }
+    }
+}
+
+#[test]
+fn daemon_restart_preserves_identity_and_forwarded_operands() {
+    let args = [
+        OsString::from("neomacs"),
+        OsString::from("--bg-daemon=work"),
+        OsString::from("--eval"),
+        OsString::from("(list 1 2)"),
+    ];
+    assert_eq!(
+        restart_args(&args),
+        vec![
+            OsString::from("--fg-daemon=work"),
+            OsString::from("--eval"),
+            OsString::from("(list 1 2)")
+        ]
+    );
+
+    let foreground = [
+        OsString::from("neomacs"),
+        OsString::from("--fg-daemon"),
+        OsString::from("--"),
+        OsString::from("--daemon"),
+    ];
+    assert_eq!(
+        restart_args(&foreground),
+        vec![
+            OsString::from("--fg-daemon"),
+            OsString::from("--"),
+            OsString::from("--daemon")
+        ]
+    );
+}
+
+#[cfg(windows)]
+#[test]
+fn windows_daemon_readiness_event_is_manual_reset_and_unique() {
+    use windows_sys::Win32::Foundation::{CloseHandle, WAIT_OBJECT_0, WAIT_TIMEOUT};
+    use windows_sys::Win32::System::Threading::{
+        CreateEventW, ResetEvent, SetEvent, WaitForSingleObject,
+    };
+
+    let name = unique_event_name();
+    let mut wide_name: Vec<u16> = name.encode_utf16().collect();
+    wide_name.push(0);
+    let event = unsafe { CreateEventW(std::ptr::null_mut(), 1, 0, wide_name.as_ptr()) };
+    assert!(!event.is_null());
+    assert_ne!(unique_event_name(), name);
+
+    assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+    assert_ne!(unsafe { SetEvent(event) }, 0);
+    assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_OBJECT_0);
+    assert_eq!(
+        unsafe { WaitForSingleObject(event, 0) },
+        WAIT_OBJECT_0,
+        "manual-reset event remains signaled"
+    );
+    assert_ne!(unsafe { ResetEvent(event) }, 0);
+    assert_eq!(unsafe { WaitForSingleObject(event, 0) }, WAIT_TIMEOUT);
+    unsafe {
+        CloseHandle(event);
     }
 }

@@ -27,5 +27,9 @@ mod main_stack_overflow;
 #[path = "neomacsclient_cli.rs"]
 mod neomacsclient_cli;
 
+#[cfg(windows)]
+#[path = "neomacs_daemon_cli.rs"]
+mod neomacs_daemon_cli;
+
 #[path = "tcp_server_lifecycle.rs"]
 mod tcp_server_lifecycle;

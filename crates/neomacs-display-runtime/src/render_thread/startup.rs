@@ -219,6 +219,12 @@ pub(super) enum InitialWindow {
 #[derive(Default)]
 struct PreparingCommands(VecDeque<RenderCommand>);
 
+pub(super) fn exit_before_native_wait(event_loop: &dyn ActiveEventLoop) {
+    // Win32 winit enters one more native wait after `about_to_wait` returns.
+    event_loop.set_control_flow(ControlFlow::Poll);
+    event_loop.exit();
+}
+
 impl PreparingCommands {
     fn drain(&mut self, receiver: &Receiver<RenderCommand>) -> CommandFlow<()> {
         // Bound each dispatch so command traffic cannot starve readiness or
@@ -430,7 +436,7 @@ impl<F: FnOnce(InitialWindowSize) -> RenderApp> ApplicationHandler for StartingA
                         // status or panic, just as after readiness below.
                         *self.outcome.borrow_mut() = Outcome::EvaluatorExited;
                         self.phase = Phase::Stopped;
-                        event_loop.exit();
+                        exit_before_native_wait(event_loop);
                         return;
                     }
                 };
@@ -444,7 +450,7 @@ impl<F: FnOnce(InitialWindowSize) -> RenderApp> ApplicationHandler for StartingA
                     Some(Err(error)) => {
                         *self.outcome.borrow_mut() = Outcome::Failed(error);
                         self.phase = Phase::Stopped;
-                        event_loop.exit();
+                        exit_before_native_wait(event_loop);
                         return;
                     }
                     None => {}
@@ -453,7 +459,7 @@ impl<F: FnOnce(InitialWindowSize) -> RenderApp> ApplicationHandler for StartingA
             if commands.drain(receiver).is_break() {
                 *self.outcome.borrow_mut() = Outcome::EvaluatorExited;
                 self.phase = Phase::Stopped;
-                event_loop.exit();
+                exit_before_native_wait(event_loop);
                 return;
             }
             if !receiver.is_empty() {
@@ -473,7 +479,7 @@ impl<F: FnOnce(InitialWindowSize) -> RenderApp> ApplicationHandler for StartingA
                 // 0) from panic. Completion after readiness is not itself an error.
                 *self.outcome.borrow_mut() = Outcome::EvaluatorExited;
                 self.phase = Phase::Stopped;
-                event_loop.exit();
+                exit_before_native_wait(event_loop);
                 return;
             }
             if !self.can_create_surfaces {
@@ -520,7 +526,7 @@ impl<F: FnOnce(InitialWindowSize) -> RenderApp> ApplicationHandler for StartingA
         }) {
             *self.outcome.borrow_mut() = Outcome::EvaluatorExited;
             self.phase = Phase::Stopped;
-            event_loop.exit();
+            exit_before_native_wait(event_loop);
             return;
         }
         if let Phase::Running(app) = &mut self.phase {
@@ -534,7 +540,7 @@ impl<F: FnOnce(InitialWindowSize) -> RenderApp> ApplicationHandler for StartingA
                 if let Some(error) = app.startup_error.take() {
                     *self.outcome.borrow_mut() = Outcome::GpuFailed(error);
                     self.phase = Phase::Stopped;
-                    event_loop.exit();
+                    exit_before_native_wait(event_loop);
                 } else if app.gpu.is_some() {
                     self.evaluator = None;
                     *self.outcome.borrow_mut() = Outcome::Running;

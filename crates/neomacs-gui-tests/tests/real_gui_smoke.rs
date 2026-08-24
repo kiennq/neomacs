@@ -364,7 +364,7 @@ fn assert_oversized_xwidget_page_visible(
             "skipping WebView pixel-composition assertion: runtime reported no WebView \
              backend; semantic oversized-xwidget assertions passed"
         );
-        return;
+        return Some(result.artifacts.stdout);
     }
 
     let readback = image::open(&result.artifacts.png)
