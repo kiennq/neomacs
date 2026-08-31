@@ -133,6 +133,23 @@ pub(crate) struct CompileStats {
     pub(crate) phase_ns: [u64; <CompilePhase as strum::EnumCount>::COUNT],
 }
 
+/// Process-global native-cache counters. The native-cache state owns the
+/// instance; this plain-data type deliberately contains no loader handles or
+/// thread-affine state.
+#[derive(Clone, Copy, Debug, Default, Eq, PartialEq)]
+pub(crate) struct NativeCacheCounters {
+    pub indexed_leaves: u64,
+    pub indexed_generations: u64,
+    pub loaded_leaves: u64,
+    pub loaded_generations: u64,
+    pub hits: u64,
+    pub misses: u64,
+    pub validation_failures: u64,
+    pub emitted_leaves: u64,
+    pub skipped_leaves: u64,
+    pub bytes: u64,
+}
+
 /// Number of deopt census buckets.
 pub(crate) const DEOPT_CAUSES: usize = super::reopt::DeoptCause::CENSUS_NAMES.len();
 

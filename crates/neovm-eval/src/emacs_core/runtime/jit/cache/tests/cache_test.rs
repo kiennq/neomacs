@@ -18,6 +18,132 @@ fn nullary_fn(ops: Vec<Op>, constants: Vec<Value>) -> ByteCodeFunction {
     f
 }
 
+#[test]
+fn native_cache_prewarm_replaces_stale_inline_leaf_and_survives_redefinition() {
+    clear_with_serial_receipt().expect("serial jit grace");
+    let mut ev = crate::emacs_core::eval::Context::new(crate::test_utils::unit_runtime());
+
+    let c_id = intern("native-cache-prewarm-stale-callee");
+    let c_sym = Value::from_sym_id(c_id);
+    let mut c = ByteCodeFunction::new(LambdaParams {
+        required: vec![intern("arg")],
+        optional: Vec::new(),
+        rest: None,
+    });
+    c.set_lexical(true);
+    c.set_ops(vec![Op::Dup, Op::Mul, Op::Return]);
+    c.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
+    ev.obarray
+        .set_symbol_function_id(c_id, Value::make_bytecode(c));
+
+    let mut f = ByteCodeFunction::new(LambdaParams {
+        required: vec![intern("arg")],
+        optional: Vec::new(),
+        rest: None,
+    });
+    f.set_lexical(true);
+    f.set_ops(vec![
+        Op::Constant(0),
+        Op::StackRef(1),
+        Op::Call(1),
+        Op::Return,
+    ]);
+    f.set_constants(vec![c_sym].into());
+    f.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
+    let id = f.jit_runtime().compiled_id_or_assign();
+
+    let mut old_leaf =
+        crate::emacs_core::jit::compile::compile_bytecode_function_with(&f, Some(&ev.obarray))
+            .expect("caller must compile");
+    old_leaf.inline_epoch = Some(ev.obarray.function_epoch());
+    let old_leaf = Rc::new(old_leaf);
+    COMPILED.with(|cache| {
+        cache
+            .borrow_mut()
+            .insert(id, CacheEntry::Compiled(Rc::clone(&old_leaf)));
+    });
+    ev.obarray.set_symbol_function_id(
+        c_id,
+        Value::make_bytecode(ByteCodeFunction::new(LambdaParams::simple(vec![intern(
+            "arg",
+        )]))),
+    );
+
+    let mut replacement = ByteCodeFunction::new(LambdaParams {
+        required: vec![intern("arg")],
+        optional: Vec::new(),
+        rest: None,
+    });
+    replacement.set_lexical(true);
+    replacement.set_ops(vec![Op::StackRef(0), Op::Return]);
+    replacement.set_max_stack(crate::emacs_core::bytecode::StackDepth::for_test(16));
+    let replacement = Rc::new(
+        crate::emacs_core::jit::compile::compile_bytecode_function_with(
+            &replacement,
+            Some(&ev.obarray),
+        )
+        .expect("replacement must compile"),
+    );
+
+    let content = crate::emacs_core::jit::aot::leaf_content_hash(
+        f.executable_ops(),
+        f.constants(),
+        f.params().named().expect("named params").required.len(),
+    )
+    .expect("fixture body must hash");
+    crate::emacs_core::jit::native_cache::reset_for_test();
+    crate::emacs_core::jit::native_cache::install_index(
+        crate::emacs_core::jit::native_cache::GenerationIndex {
+            generations: vec![crate::emacs_core::jit::native_cache::IndexedGeneration {
+                generation_id: crate::emacs_core::jit::native_cache::GenerationId(1),
+                created_unix_secs: 1,
+                leaves: vec![crate::emacs_core::jit::native_cache::IndexedLeaf {
+                    generation_id: crate::emacs_core::jit::native_cache::GenerationId(1),
+                    created_unix_secs: 1,
+                    prekey: crate::emacs_core::jit::native_cache::FunctionPrekey::new(
+                        "native-cache-prewarm-stale-inline-f",
+                        1,
+                        f.executable_ops().len(),
+                    ),
+                    content_hash: crate::emacs_core::jit::native_cache::ContentHash(content),
+                    variant_hash: crate::emacs_core::jit::native_cache::VariantHash(0),
+                    arity: 1,
+                    entry_symbol: "entry".into(),
+                    descriptor_symbol: "descriptor".into(),
+                    descriptor_bytes: 0,
+                    reloc_recipe_bytes: 0,
+                    spec_site_count: 0,
+                }],
+            }],
+        },
+    );
+    crate::emacs_core::jit::native_cache::install_lookup_for_test(move |_, _, _| {
+        crate::emacs_core::jit::native_cache::NativeCacheLookup::Hit(Rc::clone(&replacement))
+    });
+    f.jit_runtime().mark_native_cache_prewarmed();
+
+    let result = unsafe {
+        crate::emacs_core::jit::cache::try_run_compiled(
+            &mut ev,
+            &f,
+            Value::NIL,
+            &[Value::make_int(5)],
+        )
+    }
+    .expect("prewarmed replacement must run")
+    .expect("replacement must return");
+    assert_eq!(unsafe { Value::from_bits(result) }, Value::make_int(5));
+    assert!(is_compiled_for_test(id));
+    evict_inline_dependents(c_id);
+    assert!(
+        is_compiled_for_test(id),
+        "a later callee redefinition must not evict the non-inlined replacement"
+    );
+
+    crate::emacs_core::jit::native_cache::reset_for_test();
+    clear_with_serial_receipt().expect("serial jit grace");
+}
+
 /// A body the JIT rejects is remembered on its runtime: after the one
 /// rejected compile the tier dispatcher answers `Interpret` for it without
 /// probing this cache again, until the cache forgets its verdicts.

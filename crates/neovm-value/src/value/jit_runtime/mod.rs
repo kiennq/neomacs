@@ -15,9 +15,16 @@
 //! these interim in-crate visibilities.
 
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU32, AtomicU64};
+use std::sync::atomic::{AtomicU8, AtomicU32, AtomicU64};
 
 use crate::intern::SymId;
+
+pub const NONE: u8 = 0;
+pub const LEGACY_AOT: u8 = 1;
+pub const NATIVE: u8 = 2;
+pub const PREWARM_NONE: u8 = NONE;
+pub const PREWARM_LEGACY_AOT: u8 = LEGACY_AOT;
+pub const PREWARM_NATIVE_CACHE: u8 = NATIVE;
 
 #[doc(hidden)]
 pub mod feedback;
@@ -142,13 +149,10 @@ pub struct RuntimeState {
     /// vouches that the word is its fresh mint for this source, attached to
     /// exactly one function source).
     compiled_id: AtomicU64,
-    /// Set by the AOT preload prepopulate (R2-C3) when this function's leaf was
-    /// inserted into the compiled cache at startup: `dispatch` then serves the
-    /// prewarmed native leaf FROM CALL 1 instead of interpreting until the heat
-    /// threshold — the piece that lets the AOT preload cover ONE-SHOT startup
-    /// elisp, which never gets hot. One relaxed load on the dispatch path,
-    /// never set in the default (AOT-off) configuration.
-    pub(crate) aot_prewarmed: std::sync::atomic::AtomicBool,
+    /// Prewarm source: NONE (0), legacy dump-time AOT (1), or persistent
+    /// native cache (2). The upper tiering policy preserves the legacy marker
+    /// and makes the native-cache marker one-shot.
+    pub(crate) aot_prewarmed: AtomicU8,
     /// Set once this body has been compiled and its numeric feedback read.
     ///
     /// Feedback is an input to COMPILATION; once it has been consumed every
@@ -289,7 +293,7 @@ impl RuntimeState {
                 calls: OnceLock::new(),
             },
             compiled_id: AtomicU64::new(0),
-            aot_prewarmed: std::sync::atomic::AtomicBool::new(false),
+            aot_prewarmed: AtomicU8::new(NONE),
             numeric_feedback_consumed: std::sync::atomic::AtomicBool::new(false),
             leaf_slot: AtomicU64::new(0),
             leaf_slot_epoch: AtomicU64::new(0),
@@ -689,7 +693,7 @@ impl FeedbackVec {
 impl RuntimeState {
     #[inline]
     #[doc(hidden)]
-    pub fn aot_prewarmed_ref(&self) -> &std::sync::atomic::AtomicBool {
+    pub fn aot_prewarmed_ref(&self) -> &AtomicU8 {
         &self.aot_prewarmed
     }
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]

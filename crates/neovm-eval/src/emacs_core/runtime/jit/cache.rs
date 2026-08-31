@@ -3197,9 +3197,69 @@ pub(crate) unsafe fn try_run_compiled(
         ctx.is_null() || !unsafe { (*ctx).legacy_jit_withdrawn() },
         "contract breach: try_run_compiled called after legacy serial JIT withdrawal"
     );
-    let id = func.jit_runtime().compiled_id_or_assign();
+    let rt = func.jit_runtime();
+    let id = rt.compiled_id_or_assign();
     if id > max_compiled_id() {
         return Ok(None);
+    }
+    // Persistent native-cache markers are deliberately strict and one-shot:
+    // a miss or ineligible source clears the marker and falls to ordinary
+    // interpretation/JIT, never to an early JIT compile or a cache entry.
+    let native_cache_prewarm = rt.is_native_cache_prewarmed();
+    if native_cache_prewarm && (rt.patched_prefix() != 0 || rt.reopt_count() != 0) {
+        rt.clear_native_cache_prewarmed();
+        return Ok(None);
+    }
+    if native_cache_prewarm {
+        let Some(obarray) = (!ctx.is_null()).then(|| unsafe { &*(*ctx).obarray }) else {
+            rt.clear_native_cache_prewarmed();
+            return Ok(None);
+        };
+        match super::native_cache::try_load_prewarmed(func, obarray) {
+            super::native_cache::NativeCacheLookup::Hit(leaf) => {
+                rt.clear_native_cache_prewarmed();
+                let leaf = COMPILED.with(|cache| {
+                    let mut cache = cache.borrow_mut();
+                    evict_stale_inline_leaf(&mut cache, id, Some(obarray));
+                    match cache.get(id) {
+                        // An in-flight upgrade or pending backend remains
+                        // authoritative; do not replace it from this strict
+                        // call-one lookup.
+                        Some(
+                            entry @ (CacheEntry::Compiled(_) | CacheEntry::CompiledUpgrading(_)),
+                        ) => entry
+                            .live_leaf()
+                            .filter(|leaf| leaf.accepts(args.len()))
+                            .cloned(),
+                        Some(CacheEntry::Pending(job)) if job.is_ready() => {
+                            let live = (!ctx.is_null()).then(|| unsafe { &*ctx });
+                            install_pending(&mut cache, id, Some(rt), live)
+                                .filter(|leaf| leaf.accepts(args.len()))
+                        }
+                        Some(CacheEntry::Pending(_)) => None,
+                        _ => {
+                            if !leaf.accepts(args.len()) {
+                                None
+                            } else {
+                                record_compiled_heap();
+                                record_compiled_obarray(Some(obarray));
+                                register_inline_deps(id, &leaf);
+                                cache.insert(id, CacheEntry::Compiled(Rc::clone(&leaf)));
+                                Some(Rc::clone(&leaf))
+                            }
+                        }
+                    }
+                });
+                return match leaf {
+                    Some(leaf) => run_resolved_leaf(ctx, func, func_value, &leaf, args),
+                    None => Ok(None),
+                };
+            }
+            super::native_cache::NativeCacheLookup::Miss => {
+                rt.clear_native_cache_prewarmed();
+                return Ok(None);
+            }
+        }
     }
     // Debug aid: dump the body of one compiled function by id.
     {
@@ -3436,6 +3496,19 @@ pub(crate) unsafe fn try_run_compiled(
             // SAFETY: `ctx` is the live owner `Context` guaranteed by this function's contract and any `args_ptr`/`leaf` arguments remain valid for the call.
             unsafe { run_resolved_leaf(ctx, func, func_value, &leaf, args) }
         }
+    }
+}
+
+fn evict_stale_inline_leaf(cache: &mut DenseCache, id: u64, obarray: Option<&Obarray>) {
+    let stale = cache
+        .get(id)
+        .and_then(CacheEntry::live_leaf)
+        .is_some_and(|leaf| {
+            leaf.inline_epoch().is_some()
+                && leaf.inline_epoch() != obarray.map(|ob| ob.function_epoch())
+        });
+    if stale {
+        cache.remove(id);
     }
 }
 

@@ -34,6 +34,8 @@ pub struct FunctionCellObserver {
     pub(super) evict_inline_dependents: fn(SymId),
     /// Keep the previous byte-code value alive while compiled frames may run it.
     pub(super) pin_redefined: fn(SymId, Value),
+    /// Mark a newly published named bytecode function for persistent cache prewarm.
+    pub(super) published: fn(SymId, Value),
 }
 
 impl FunctionCellObserver {
@@ -43,12 +45,14 @@ impl FunctionCellObserver {
         cell_unchanged: fn(),
         evict_inline_dependents: fn(SymId),
         pin_redefined: fn(SymId, Value),
+        published: fn(SymId, Value),
     ) -> Self {
         Self {
             epoch_bump,
             cell_unchanged,
             evict_inline_dependents,
             pin_redefined,
+            published,
         }
     }
 }
@@ -59,7 +63,7 @@ static FUNCTION_CELL_OBSERVER: OnceLock<FunctionCellObserver> = OnceLock::new();
 static FUNCTION_CELL_OBSERVER_IDENTITY: OnceLock<&'static FunctionCellObserver> = OnceLock::new();
 
 const _: () = {
-    assert!(size_of::<FunctionCellObserver>() == 4 * size_of::<fn()>());
+    assert!(size_of::<FunctionCellObserver>() == 5 * size_of::<fn()>());
     assert!(align_of::<FunctionCellObserver>() == align_of::<fn()>());
 };
 

@@ -48,6 +48,9 @@ dbus-vendored = []
 pkg-config.workspace = true
 # The C long-double bridge this crate's float builtins call.
 cc = "1.4.5"
+# Native-cache build support audits objects compiled by this package.
+object = { version = "0.39", default-features = false, features = ["read", "std"] }
+sha2.workspace = true
 
 [dependencies]
 # B3 TEST-SUPPORT-VIS: pub only in the test-support build; product visibility
@@ -152,6 +155,10 @@ neomacs-test-env.workspace = true
 tracing-subscriber.workspace = true
 neomacs-infra.workspace = true
 tree-sitter-json = "0.24"
+
+[[test]]
+name = "native_cache_build_support"
+path = "tests/native_cache_build_support.rs"
 
 [lints.rust]
 # Split-wave class guard (LEAD 11:5xZ): deny accidental self-recursion.

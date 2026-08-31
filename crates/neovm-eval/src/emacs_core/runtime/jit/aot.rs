@@ -799,11 +799,6 @@ pub(crate) struct AotSpecSite {
 /// callee_reloc_idx:4). Fixed so the loader can bound + slice the spec-section.
 const SPEC_SITE_BYTES: usize = 1 + 1 + 2 + 4;
 
-/// Max `Op::Call` spec sites a single leaf may carry — bounds a crafted/corrupt
-/// `spec_count` before it drives a huge allocation/over-read. Real leaves have a
-/// handful; the operand stack is a u16 so no honest body approaches this.
-const MAX_SPEC_SITES: u32 = 64 * 1024;
-
 /// The decoded descriptor: leaf metadata + the reloc rebuild recipe bytes.
 pub(crate) struct AotDescriptor {
     pub meta: super::compile::AotLeafMeta,
@@ -883,6 +878,9 @@ pub(crate) fn encode_descriptor(
 /// Parse a descriptor blob. Returns `None` on a bad magic/version/ABI_TAG or a
 /// truncated blob — the loader then refuses the artifact and falls back to JIT.
 pub(crate) fn decode_descriptor(bytes: &[u8]) -> Option<AotDescriptor> {
+    if bytes.len() > super::native_cache::MAX_DESCRIPTOR_BYTES as usize {
+        return None;
+    }
     fn rd_u32(b: &[u8], at: &mut usize) -> Option<u32> {
         let v = b.get(*at..*at + 4)?;
         *at += 4;
@@ -919,10 +917,13 @@ pub(crate) fn decode_descriptor(bytes: &[u8]) -> Option<AotDescriptor> {
     let reloc_count = rd_u32(bytes, &mut at)?;
     // v2: spec_count sits right before recipe_len.
     let spec_count = rd_u32(bytes, &mut at)?;
-    if spec_count > MAX_SPEC_SITES {
+    if spec_count > super::native_cache::MAX_SPEC_SITES {
         return None; // crafted/corrupt count — fail closed.
     }
     let recipe_len = rd_u64(bytes, &mut at)? as usize;
+    if recipe_len > super::native_cache::MAX_RELOC_RECIPE_BYTES as usize {
+        return None;
+    }
     // checked_add (audit minor): recipe_len is untrusted; match the file's
     // all-checked-slicing invariant so a crafted blob fails closed (None), never
     // debug-panics on overflow, even for a future direct caller of this fn.
@@ -4936,9 +4937,6 @@ pub(crate) fn load_leaf_from_unit(
     // and the blob gained a spec-section (`spec_count` × SPEC_SITE_BYTES) AFTER the
     // recipe. v3 (A3): a pool-index section (`reloc_count` × u32) follows it.
     const HDR: usize = 4 + 4 + 4 + 8 + 8 + 5 + 8 + 4 + 4 + 8; // encode_descriptor (=57)
-    // A generous cap: a leaf's reloc recipe is tiny in practice. Rejects an absurd
-    // length before it drives a huge over-read.
-    const MAX_RECIPE_LEN: usize = 1 << 20; // 1 MiB
     // SAFETY: `desc_ptr` is an exported descriptor of `unit` (the index or the
     // dlsym named it); the header is read before any length is trusted.
     let desc_bytes: &[u8] = unsafe {
@@ -4959,11 +4957,11 @@ pub(crate) fn load_leaf_from_unit(
             return None;
         }
         let spec_count = u32::from_le_bytes(hdr[HDR - 12..HDR - 8].try_into().ok()?);
-        if spec_count > MAX_SPEC_SITES {
+        if spec_count > super::native_cache::MAX_SPEC_SITES {
             return None;
         }
         let recipe_len = u64::from_le_bytes(hdr[HDR - 8..HDR].try_into().ok()?) as usize;
-        if recipe_len > MAX_RECIPE_LEN {
+        if recipe_len > super::native_cache::MAX_RELOC_RECIPE_BYTES as usize {
             return None;
         }
         let spec_bytes = (spec_count as usize).checked_mul(SPEC_SITE_BYTES)?;
@@ -4972,6 +4970,9 @@ pub(crate) fn load_leaf_from_unit(
             .checked_add(recipe_len)?
             .checked_add(spec_bytes)?
             .checked_add(pool_bytes)?;
+        if total > super::native_cache::MAX_DESCRIPTOR_BYTES as usize {
+            return None;
+        }
         std::slice::from_raw_parts(desc_ptr, total)
     };
 

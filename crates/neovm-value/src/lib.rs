@@ -28,6 +28,7 @@ pub mod minibuffer_state;
 pub mod plist;
 pub mod poll_due;
 pub mod prefix;
+pub mod private_directory;
 pub mod quit;
 pub mod random;
 pub mod runtime_root;

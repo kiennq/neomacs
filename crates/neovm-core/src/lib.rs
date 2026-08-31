@@ -14,6 +14,7 @@ pub use neovm_value::display_vocab;
 pub use neovm_value::gc_trace;
 #[cfg(not(test))]
 pub use neovm_value::heap_types;
+pub use neovm_value::private_directory;
 #[cfg(test)]
 #[path = "../core_test_facades/heap_types.rs"]
 pub mod heap_types;

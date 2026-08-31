@@ -4590,6 +4590,10 @@ impl Obarray {
         sym.function_unbound = false;
         if !unchanged {
             self.note_function_redefined(id, FunctionEpochBump::InternalCellWrite, previous);
+            #[cfg(feature = "jit")]
+            if let Some(observer) = function_cell_observer() {
+                (observer.published)(id, function);
+            }
         } else {
             note_function_cell_unchanged();
         }
@@ -4719,6 +4723,10 @@ impl Obarray {
         sym.function_unbound = false;
         if !unchanged {
             self.note_function_redefined(id, why, previous);
+            #[cfg(feature = "jit")]
+            if let Some(observer) = function_cell_observer() {
+                (observer.published)(id, function);
+            }
         } else {
             note_function_cell_unchanged();
         }

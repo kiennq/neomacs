@@ -9,6 +9,8 @@
 
 #[path = "../../build_support/host_cfg.rs"]
 mod host_cfg;
+#[path = "build_support/native_cache.rs"]
+mod native_cache;
 
 /// Compile the C long-double bridge with Cargo's target toolchain. `cc` also
 /// discovers Visual Studio tools outside PATH and selects the target CRT.
@@ -32,4 +34,5 @@ fn main() {
     println!("cargo:rerun-if-changed=../../build_support/float_format.c");
     compile_float_format();
     host_cfg::configure_all();
+    native_cache::emit_native_cache_build_metadata();
 }

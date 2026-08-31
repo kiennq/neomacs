@@ -9092,6 +9092,10 @@ mod gc_thread_per_heap_tests;
 #[path = "tests/jit_leaf_slot_test.rs"]
 mod jit_leaf_slot_tests;
 
+#[cfg(all(test, feature = "jit"))]
+#[path = "tests/native_cache_prewarm_test.rs"]
+mod native_cache_prewarm_tests;
+
 // Baseline known-fixnum analysis must honour Float feedback (silent-miscompile regression).
 #[cfg(test)]
 #[path = "tests/jit_known_fixnum_float_test.rs"]

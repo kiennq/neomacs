@@ -165,6 +165,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use crate::emacs_core::jit::feedback::SourceFeedbackExt;
 #[cfg(any(test, feature = "test-support"))]
 use neovm_value::intern::SymId;
+use neovm_value::value::jit_runtime::{LEGACY_AOT, NATIVE, NONE};
 
 /// Cranelift codegen backend (Phase 3+). Only compiled with the `jit` feature,
 /// since it links Cranelift. Today it exposes a self-contained smoke path that
@@ -189,6 +190,10 @@ pub(crate) mod vframe;
 /// calls ([`cache::try_run_compiled`]). Only built with the `jit` feature.
 #[cfg(feature = "jit")]
 pub mod cache;
+/// Persistent native-cache configuration, manifest index, and bounded prewarm
+/// lookup foundation. Storage and loader publication remain feature-gated.
+#[cfg(feature = "jit")]
+pub mod native_cache;
 #[cfg(feature = "jit")]
 pub(crate) mod source_suspension;
 
@@ -1128,6 +1133,12 @@ pub(crate) trait RuntimeStateTieringExt {
     fn mark_aot_prewarmed(&self);
     /// Whether this function is marked to run a preload leaf from call 1.
     fn is_aot_prewarmed(&self) -> bool;
+    /// Mark a persistent native-cache candidate for one strict call-one lookup.
+    fn mark_native_cache_prewarmed(&self);
+    /// Whether the next dispatch must perform the persistent native-cache lookup.
+    fn is_native_cache_prewarmed(&self) -> bool;
+    /// Clear only the persistent native-cache marker.
+    fn clear_native_cache_prewarmed(&self);
     #[cfg(any(test, feature = "test-support"))]
     fn set_hot_for_test(&self);
     /// Test-only: set the heat outright (re-tier tests).
@@ -1427,7 +1438,7 @@ impl RuntimeStateTieringExt for RuntimeState {
         let prev = self.heat_ref().load(Ordering::Relaxed);
         let now = prev.saturating_add(1);
         self.heat_ref().store(now, Ordering::Relaxed);
-        if self.aot_prewarmed_ref().load(Ordering::Relaxed) {
+        if self.aot_prewarmed_ref().load(Ordering::Relaxed) != NONE {
             return Plan::Compiled;
         }
         if self.native_rejected() || self.tier_up_deferred(now) {
@@ -1488,7 +1499,7 @@ impl RuntimeStateTieringExt for RuntimeState {
         let prev = self.heat_ref().load(Ordering::Relaxed);
         let now = prev.saturating_add(1);
         self.heat_ref().store(now, Ordering::Relaxed);
-        if self.aot_prewarmed_ref().load(Ordering::Relaxed) {
+        if self.aot_prewarmed_ref().load(Ordering::Relaxed) != NONE {
             Plan::Compiled
         } else if self.native_rejected() || self.tier_up_deferred(now) {
             Plan::Interpret
@@ -1649,13 +1660,40 @@ impl RuntimeStateTieringExt for RuntimeState {
     /// field doc): `dispatch` returns `Plan::Compiled` from call 1.
     fn mark_aot_prewarmed(&self) {
         self.aot_prewarmed_ref()
-            .store(true, std::sync::atomic::Ordering::Relaxed);
+            .store(LEGACY_AOT, std::sync::atomic::Ordering::Relaxed);
     }
 
     /// Whether this function is marked to run a preload leaf from call 1.
     fn is_aot_prewarmed(&self) -> bool {
         self.aot_prewarmed_ref()
             .load(std::sync::atomic::Ordering::Relaxed)
+            != NONE
+    }
+
+    /// Mark a persistent native-cache candidate without replacing a legacy
+    /// dump-time AOT marker.
+    fn mark_native_cache_prewarmed(&self) {
+        let _ = self.aot_prewarmed_ref().compare_exchange(
+            NONE,
+            NATIVE,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
+    }
+
+    /// Whether the next dispatch must perform the persistent native-cache lookup.
+    fn is_native_cache_prewarmed(&self) -> bool {
+        self.aot_prewarmed_ref().load(Ordering::Relaxed) == NATIVE
+    }
+
+    /// Clear only the persistent native-cache marker after lookup.
+    fn clear_native_cache_prewarmed(&self) {
+        let _ = self.aot_prewarmed_ref().compare_exchange(
+            NATIVE,
+            NONE,
+            Ordering::Relaxed,
+            Ordering::Relaxed,
+        );
     }
 
     #[cfg(any(test, feature = "test-support"))]
@@ -1813,7 +1851,7 @@ impl RuntimeStateTieringExt for RuntimeState {
     /// otherwise answer `Compiled` from call 1 and skip a re-profile window.
     #[cfg_attr(not(feature = "jit"), allow(dead_code))]
     fn clear_aot_prewarmed(&self) {
-        self.aot_prewarmed_ref().store(false, Ordering::Relaxed);
+        self.aot_prewarmed_ref().store(NONE, Ordering::Relaxed);
     }
 }
 
@@ -1832,6 +1870,7 @@ pub(crate) fn install_function_cell_observer_seam() {
         stats::note_function_cell_unchanged,
         cache::evict_inline_dependents,
         cache::pin_redefined_function,
+        native_cache::on_function_published,
     );
     // SAFETY: only Context::new_inner and Context::from_dump call this
     // adapter, before exposing the constructed or restored Context. OBSERVER
